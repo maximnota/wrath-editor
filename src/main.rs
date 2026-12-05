@@ -126,6 +126,7 @@ fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u3
         "undo" => editor.undo(),
         "build" => editor.build_game(engine),
         "close" => editor.close_project(),
+        "settings" => editor.settings_open = !editor.settings_open,
         "new_project" => {
             let (path, mode) = rest.rsplit_once(' ').unwrap_or((rest, "3d"));
             let path = std::path::Path::new(path);

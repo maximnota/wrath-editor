@@ -69,6 +69,8 @@ pub struct Editor {
     pub hub: Option<Hub>,
     /// Asking whether to save before leaving the project.
     pub confirm_close: bool,
+    /// The Settings window is showing.
+    pub settings_open: bool,
 }
 
 impl Editor {
@@ -109,6 +111,7 @@ impl Editor {
             settings: ProjectSettings::default(),
             hub: None,
             confirm_close: false,
+            settings_open: false,
         };
         match project {
             Some(path) => {
@@ -305,7 +308,9 @@ impl Editor {
             if self.confirm_close {
                 crate::panels::confirm_close(self, &mut ui, full);
             } else if self.play.is_none() {
-                self.viewport_ui(&mut ui, viewport_rect);
+                if !self.settings_open {
+                    self.viewport_ui(&mut ui, viewport_rect);
+                }
                 crate::panels::left(self, &mut ui, Rect::new(0.0, TOOLBAR, LEFT, window.y - TOOLBAR));
                 crate::panels::right(self, &mut ui, Rect::new(window.x - RIGHT, TOOLBAR, RIGHT, window.y - TOOLBAR));
                 crate::panels::bottom(self, &mut ui, Rect::new(LEFT, window.y - BOTTOM, window.x - LEFT - RIGHT, BOTTOM));
@@ -314,7 +319,11 @@ impl Editor {
             }
             if !self.confirm_close {
                 crate::panels::toolbar(self, &mut ui, toolbar);
-                self.shortcuts(&mut ui);
+                if self.settings_open && self.play.is_none() {
+                    crate::panels::settings_window(self, &mut ui, full);
+                } else {
+                    self.shortcuts(&mut ui);
+                }
             }
             ui.finish();
         }

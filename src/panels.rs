@@ -47,7 +47,7 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             0 => ed.close_project(),
             1 => ed.new_scene(ui.e),
             2 => ed.save(ui.e),
-            3 => ed.selected = None,
+            3 => ed.settings_open = true,
             4 => ed.build_game(ui.e),
             _ => {
                 if let Err(e) = crate::editor::open_with_system(&ed.project) {
@@ -69,8 +69,8 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         }
         let _ = next(6.0);
         let b = next(76.0);
-        if ui.toggle(id("settings"), b, "Settings", ed.selected.is_none()) {
-            ed.selected = None;
+        if ui.toggle(id("settings"), b, "Settings", ed.settings_open) {
+            ed.settings_open = !ed.settings_open;
         }
         ui.tooltip(b, "Project and scene settings: 2D or 3D, the start scene, background, lighting...");
     }
@@ -311,14 +311,17 @@ fn row_label(ui: &mut Ui, r: Rect, text: &str) {
 }
 
 pub fn right(ed: &mut Editor, ui: &mut Ui, r: Rect) {
-    let title = if ed.selected.is_some() { "Inspector" } else { "Settings" };
+    let title = "Inspector";
     let body = panel(ui, r, title);
     let scroll_id = id("inspector");
     let offset = ui.begin_scroll(scroll_id, body);
     let mut rows = Rows { x: body.x + 10.0, y: body.y + 6.0 - offset, w: body.w - 20.0 };
     match ed.selected {
         Some(selected) => entity_inspector(ed, ui, &mut rows, selected),
-        None => scene_settings(ed, ui, &mut rows),
+        None => {
+            let r = rows.full(ROW);
+            ui.label(r, theme::TEXT_DIM, "Select an object to see its properties.");
+        }
     }
     let content = rows.y + offset - body.y + 10.0;
     ui.end_scroll(scroll_id, body, content);
@@ -836,4 +839,25 @@ pub fn confirm_close(ed: &mut Editor, ui: &mut Ui, window: Rect) {
     if ui.button(id("confirm-cancel"), Rect::new(r.x + 36.0 + 2.0 * w, y, w, 30.0), "Cancel") || ui.e.key_pressed(wrath_game_engine::Key::ESCAPE) {
         ed.confirm_close = false;
     }
+}
+
+/// The Settings window: project and scene settings, over the editor.
+pub fn settings_window(ed: &mut Editor, ui: &mut Ui, window: Rect) {
+    ui.rect(Rect::new(window.x, window.y + crate::editor::TOOLBAR, window.w, window.h - crate::editor::TOOLBAR), glam::Vec4::new(0.0, 0.0, 0.0, 0.45));
+    let w = 460.0f32.min(window.w - 40.0);
+    let h = 640.0f32.min(window.h - crate::editor::TOOLBAR - 40.0);
+    let r = Rect::new(window.x + (window.w - w) / 2.0, window.y + crate::editor::TOOLBAR + 20.0, w, h);
+    let body = panel(ui, r, "Settings");
+    ui.outline(r, theme::BORDER);
+    let close = Rect::new(r.x + r.w - 28.0, r.y + 3.0, 24.0, 20.0);
+    if ui.button(id("settings-close"), close, "x") || (ui.e.key_pressed(wrath_game_engine::Key::ESCAPE) && !ui.s.typing() && ui.s.popup.is_none()) {
+        ed.settings_open = false;
+    }
+    let scroll_id = id("settings-scroll");
+    let offset = ui.begin_scroll(scroll_id, body);
+    let mut rows = Rows { x: body.x + 12.0, y: body.y + 6.0 - offset, w: body.w - 24.0 };
+    let top = rows.y;
+    scene_settings(ed, ui, &mut rows);
+    let content = rows.y - top + 12.0;
+    ui.end_scroll(scroll_id, body, content);
 }
