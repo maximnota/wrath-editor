@@ -1,0 +1,25 @@
+[package]
+name = "wrath-editor"
+version = "0.1.0"
+edition = "2024"
+description = "A scene editor for the Wrath game engine, scripted in Python, Luau or Rust"
+
+[features]
+default = ["python"]
+#Python scripting embeds the Python found at build time (it must be installed to run the editor);
+#build with --no-default-features to leave it out
+python = ["dep:pyo3"]
+
+[dependencies]
+wrath-game-engine = { git = "https://github.com/maximnota/wrath-game-engine" }
+glam = { version = "0.34.3", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mlua = { version = "0.12", features = ["luau"] }
+libloading = "0.8"
+pyo3 = { version = "0.30", features = ["auto-initialize"], optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

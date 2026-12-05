@@ -1,0 +1,794 @@
+//! The editor's panels: toolbar, hierarchy, inspector, project files and console.
+
+use glam::{Vec2, Vec3, Vec4};
+use wrath_game_engine::{MouseButton, Rect};
+
+use crate::editor::{BottomTab, Editor};
+use crate::scene::{capitalise, CameraComponent, Entity, Light, LightKind, Mode, Shading, Shape};
+use crate::scripting::{Language, Level};
+use crate::ui::{id, theme, Ui, ROW};
+use crate::viewport::Tool;
+
+const PRIMITIVES: [&str; 8] = ["cube", "sphere", "plane", "pyramid", "quad", "circle", "triangle", "mobius"];
+
+fn panel(ui: &mut Ui, r: Rect, title: &str) -> Rect {
+    ui.rect(r, theme::PANEL);
+    let (header, body) = r.cut_top(26.0);
+    ui.rect(header, theme::HEADER);
+    ui.rect(Rect::new(r.x, r.y, r.w, 1.0), theme::BORDER);
+    ui.label(Rect::new(header.x + 8.0, header.y, header.w - 16.0, header.h), theme::TEXT, title);
+    body
+}
+
+// ---------------------------------------------------------------------------------------------
+// Toolbar
+// ---------------------------------------------------------------------------------------------
+
+pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
+    ui.rect(r, theme::BG);
+    ui.rect(Rect::new(r.x, r.y + r.h - 1.0, r.w, 1.0), theme::BORDER);
+    let y = r.y + 7.0;
+    let h = r.h - 14.0;
+    let mut x = r.x + 8.0;
+    let mut next = |w: f32| {
+        let rect = Rect::new(x, y, w, h);
+        x += w + 4.0;
+        rect
+    };
+
+    // file menu
+    let file = next(52.0);
+    if ui.button(id("file"), file, "File") {
+        let items = ["New 3D Scene", "New 2D Scene", "Save   (Cmd/Ctrl+S)", "Build Game", "Show Project Folder"];
+        ui.open_menu(id("file-menu"), file, items.map(String::from).to_vec(), 180.0);
+    }
+    if let Some(i) = ui.menu_result(id("file-menu")) {
+        match i {
+            0 => ed.new_scene(ui.e, false),
+            1 => ed.new_scene(ui.e, true),
+            2 => ed.save(ui.e),
+            3 => ed.build_game(ui.e),
+            _ => {
+                if let Err(e) = crate::editor::open_with_system(&ed.project) {
+                    ed.log(Level::Error, e);
+                }
+            }
+        }
+    }
+    let _ = next(6.0);
+
+    let playing = ed.play.is_some();
+    if !playing {
+        for (tool, label, key) in [(Tool::View, "View", "Q"), (Tool::Move, "Move", "W"), (Tool::Rotate, "Rotate", "E"), (Tool::Scale, "Scale", "R")] {
+            let b = next(58.0);
+            if ui.toggle(id(("tool", label)), b, label, ed.tool == tool) {
+                ed.tool = tool;
+            }
+            ui.tooltip(b, &format!("{label} tool ({key})"));
+        }
+        let _ = next(6.0);
+        let mode = ed.scene.settings.mode;
+        let b = next(40.0);
+        if ui.toggle(id("3d"), b, "3D", mode == Mode::ThreeD) {
+            ed.scene.settings.mode = Mode::ThreeD;
+        }
+        let b = next(40.0);
+        if ui.toggle(id("2d"), b, "2D", mode == Mode::TwoD) {
+            ed.scene.settings.mode = Mode::TwoD;
+        }
+        ui.tooltip(b, "2D: an orthographic view of the XY plane; new shapes are unlit sprites");
+    }
+
+    // play controls in the middle
+    let center = r.x + r.w / 2.0;
+    let play_rect = Rect::new(center - 64.0, y, 62.0, h);
+    let pause_rect = Rect::new(center + 2.0, y, 62.0, h);
+    let compiling = ed.compiling.is_some();
+    let label = if playing { "Stop" } else if compiling { "..." } else { "Play" };
+    if ui.button_colored(id("play"), play_rect, label, Some(if playing { theme::ACCENT } else { theme::BUTTON })) {
+        ed.toggle_play(ui.e);
+    }
+    ui.tooltip(play_rect, "Play / Stop (Cmd/Ctrl+P)");
+    if let Some(play) = &mut ed.play {
+        if ui.toggle(id("pause"), pause_rect, "Pause", play.paused) {
+            play.paused = !play.paused;
+        }
+        if play.paused && ui.button(id("step"), Rect::new(center + 68.0, y, 50.0, h), "Step") {
+            play.step = true;
+        }
+    }
+
+    // right side
+    let mut rx = r.x + r.w - 8.0;
+    let mut prev = |w: f32| {
+        rx -= w;
+        let rect = Rect::new(rx, y, w, h);
+        rx -= 4.0;
+        rect
+    };
+    let fps = format!("{:.0} fps", ed.fps());
+    let f = prev(60.0);
+    ui.label(f, theme::TEXT_DIM, &fps);
+    if !playing {
+        let b = prev(56.0);
+        if ui.button(id("save"), b, if ed.dirty() { "Save*" } else { "Save" }) {
+            ed.save(ui.e);
+        }
+        let b = prev(50.0);
+        if ui.button_colored(id("redo"), b, "Redo", Some(if ed.can_redo() { theme::BUTTON } else { theme::FIELD })) {
+            ed.redo();
+        }
+        let b = prev(50.0);
+        if ui.button_colored(id("undo"), b, "Undo", Some(if ed.can_undo() { theme::BUTTON } else { theme::FIELD })) {
+            ed.undo();
+        }
+    }
+    if let Some((text, until)) = ed.status.clone() {
+        if ui.e.time() < until {
+            let w = ui.text_width(&text) + 20.0;
+            let r = Rect::new(rx - w, y, w, h);
+            ui.label(r, theme::YELLOW, &text);
+        } else {
+            ed.status = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hierarchy
+// ---------------------------------------------------------------------------------------------
+
+fn add_menu_items() -> Vec<String> {
+    let mut items: Vec<String> = vec!["Empty".into()];
+    items.extend(PRIMITIVES.iter().map(|p| capitalise(p)));
+    items.extend(["Sprite", "Point Light", "Directional Light", "Spot Light", "Camera"].map(String::from));
+    items
+}
+
+fn make_from_menu(index: usize, mode: Mode) -> Entity {
+    let items = add_menu_items();
+    let name = items[index].clone();
+    let mut e = Entity { name: name.clone(), ..Default::default() };
+    match name.as_str() {
+        "Empty" => {}
+        "Sprite" => {
+            e.shape = Shape::Primitive("quad".into());
+            e.material.shading = Shading::Unlit;
+        }
+        "Point Light" => e.light = Some(Light { kind: LightKind::Point, ..Default::default() }),
+        "Directional Light" => {
+            e.light = Some(Light { kind: LightKind::Directional, intensity: 2.0, ..Default::default() });
+            e.transform.rotation = Vec3::new(-50.0, 30.0, 0.0);
+        }
+        "Spot Light" => {
+            e.light = Some(Light { kind: LightKind::Spot, intensity: 3.0, ..Default::default() });
+            e.transform.rotation = Vec3::new(-90.0, 0.0, 0.0);
+            e.transform.position.y = 3.0;
+        }
+        "Camera" => {
+            e.camera = Some(CameraComponent { orthographic: mode == Mode::TwoD, ..Default::default() });
+            e.transform.position.z = if mode == Mode::TwoD { 10.0 } else { 5.0 };
+        }
+        _ => {
+            e.shape = Shape::Primitive(name.to_lowercase());
+            if mode == Mode::ThreeD && name != "Plane" {
+                e.transform.position.y = 0.5;
+            }
+        }
+    }
+    e
+}
+
+pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
+    let body = panel(ui, r, "Hierarchy");
+    let add = Rect::new(r.x + r.w - 58.0, r.y + 3.0, 52.0, 20.0);
+    if ui.button(id("add"), add, "+ Add") {
+        ui.open_menu(id("add-menu"), add, add_menu_items(), 160.0);
+    }
+    if let Some(i) = ui.menu_result(id("add-menu")) {
+        let e = make_from_menu(i, ed.mode());
+        ed.add_entity(e);
+    }
+
+    let tree = ed.scene.tree();
+    let scroll_id = id("hierarchy");
+    let offset = ui.begin_scroll(scroll_id, body);
+    let mut row_y = body.y + 4.0 - offset;
+    let mut hovered_row = None;
+    for (entity_id, depth) in &tree {
+        let row = Rect::new(body.x + 2.0, row_y, body.w - 4.0, ROW);
+        row_y += ROW;
+        if row.y + row.h < body.y || row.y > body.y + body.h {
+            continue;
+        }
+        let Some(e) = ed.scene.get(*entity_id) else { continue };
+        let active = ed.scene.active_in_hierarchy(e.id);
+        let kind = if e.light.is_some() { "  [light]" } else if e.camera.is_some() { "  [camera]" } else if e.script.is_some() { "  [script]" } else { "" };
+        let label = format!("{}{kind}", e.name);
+        let selected = ed.selected == Some(e.id);
+        if ui.selectable(id(("row", e.id)), row, &label, selected, *depth as f32 * 14.0) {
+            ed.selected = Some(e.id);
+        }
+        if !active {
+            ui.rect(row, theme::PANEL.with_w(0.45));
+        }
+        if ui.hover(row) {
+            hovered_row = Some(e.id);
+        }
+        if ui.right_clicked(row) {
+            ed.selected = Some(e.id);
+            ui.open_menu(id("row-menu"), Rect::new(ui.mouse.x, ui.mouse.y, 0.0, 0.0), ["Duplicate", "Delete", "Add Child", "Unparent"].map(String::from).to_vec(), 140.0);
+        }
+        if ui.pressed(row) {
+            ed.hierarchy_drag = Some((e.id, ui.mouse, false));
+        }
+    }
+    let content = tree.len() as f32 * ROW + 8.0;
+    ui.end_scroll(scroll_id, body, content);
+
+    if let Some(i) = ui.menu_result(id("row-menu")) {
+        match i {
+            0 => ed.duplicate_selected(),
+            1 => ed.delete_selected(),
+            2 => {
+                if let Some(parent) = ed.selected {
+                    let child = ed.scene.add(Entity { name: "Child".into(), parent: Some(parent), ..Default::default() });
+                    ed.selected = Some(child);
+                }
+            }
+            _ => {
+                if let Some(s) = ed.selected {
+                    ed.scene.set_parent(s, None);
+                }
+            }
+        }
+    }
+
+    // drag one row onto another to parent it, or onto empty space to unparent it
+    if let Some((dragged, start, moving)) = ed.hierarchy_drag {
+        let moving = moving || (ui.mouse - start).length() > 5.0;
+        ed.hierarchy_drag = Some((dragged, start, moving));
+        if moving {
+            let name = ed.scene.get(dragged).map(|e| e.name.clone()).unwrap_or_default();
+            ui.label(Rect::new(ui.mouse.x + 12.0, ui.mouse.y, 200.0, 18.0), theme::YELLOW, &name);
+            if let Some(target) = hovered_row.filter(|t| *t != dragged) {
+                let row = tree.iter().position(|(i, _)| *i == target).unwrap_or(0);
+                let ry = body.y + 4.0 - offset + row as f32 * ROW;
+                ui.outline(Rect::new(body.x + 2.0, ry, body.w - 4.0, ROW), theme::YELLOW);
+            }
+        }
+        if !ui.e.mouse_held(MouseButton::Left) {
+            if moving {
+                if let Some(target) = hovered_row {
+                    if target != dragged {
+                        ed.scene.set_parent(dragged, Some(target));
+                    }
+                } else if body.contains(ui.mouse) {
+                    ed.scene.set_parent(dragged, None);
+                }
+            }
+            ed.hierarchy_drag = None;
+        }
+    }
+
+    // clicking empty space clears the selection
+    if ui.pressed(body) && hovered_row.is_none() {
+        ed.selected = None;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inspector
+// ---------------------------------------------------------------------------------------------
+
+/// Lays inspector rows out top to bottom.
+struct Rows {
+    x: f32,
+    y: f32,
+    w: f32,
+}
+
+impl Rows {
+    fn row(&mut self) -> (Rect, Rect) {
+        let r = Rect::new(self.x, self.y, self.w, ROW);
+        self.y += ROW + 4.0;
+        r.cut_left(96.0)
+    }
+
+    fn full(&mut self, h: f32) -> Rect {
+        let r = Rect::new(self.x, self.y, self.w, h);
+        self.y += h + 4.0;
+        r
+    }
+
+    fn section(&mut self, ui: &mut Ui, title: &str) {
+        self.y += 6.0;
+        let r = Rect::new(self.x - 8.0, self.y, self.w + 16.0, 22.0);
+        ui.rect(r, theme::HEADER);
+        ui.label(Rect::new(r.x + 8.0, r.y, r.w, r.h), theme::TEXT, title);
+        self.y += 28.0;
+    }
+}
+
+fn row_label(ui: &mut Ui, r: Rect, text: &str) {
+    ui.label(r, theme::TEXT_DIM, text);
+}
+
+pub fn right(ed: &mut Editor, ui: &mut Ui, r: Rect) {
+    let title = if ed.selected.is_some() { "Inspector" } else { "Scene Settings" };
+    let body = panel(ui, r, title);
+    let scroll_id = id("inspector");
+    let offset = ui.begin_scroll(scroll_id, body);
+    let mut rows = Rows { x: body.x + 10.0, y: body.y + 6.0 - offset, w: body.w - 20.0 };
+    match ed.selected {
+        Some(selected) => entity_inspector(ed, ui, &mut rows, selected),
+        None => scene_settings(ed, ui, &mut rows),
+    }
+    let content = rows.y + offset - body.y + 10.0;
+    ui.end_scroll(scroll_id, body, content);
+}
+
+fn scene_settings(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
+    let s = &mut ed.scene.settings;
+    rows.section(ui, "Scene");
+    let (l, f) = rows.row();
+    row_label(ui, l, "Mode");
+    let modes = ["3D".to_string(), "2D".to_string()];
+    let current = if s.mode == Mode::ThreeD { "3D" } else { "2D" };
+    if let Some(i) = ui.dropdown(id("mode"), f, current, &modes) {
+        s.mode = if i == 0 { Mode::ThreeD } else { Mode::TwoD };
+    }
+    let (l, f) = rows.row();
+    row_label(ui, l, "Background");
+    let mut bg = s.background.extend(1.0);
+    if ui.color(id("bg"), f, &mut bg, false) {
+        s.background = bg.truncate();
+    }
+    let (l, f) = rows.row();
+    row_label(ui, l, "Ambient");
+    let mut ambient = s.ambient.extend(1.0);
+    if ui.color(id("ambient"), f, &mut ambient, false) {
+        s.ambient = ambient.truncate();
+    }
+    let (l, f) = rows.row();
+    row_label(ui, l, "Fog");
+    ui.slider(id("fog"), f, &mut s.fog_density, 0.0, 0.2);
+
+    rows.section(ui, "Rendering");
+    for (label, value) in [("Sky", &mut s.sky), ("HDR", &mut s.hdr), ("Bloom", &mut s.bloom), ("Shadows", &mut s.shadows), ("SSAO", &mut s.ssao)] {
+        let (l, f) = rows.row();
+        row_label(ui, l, label);
+        ui.checkbox(id(("render", label)), f, value);
+    }
+
+    rows.section(ui, "Help");
+    let lines = [
+        "Click an object to select it; drag the",
+        "arrows/rings/boxes to move, rotate or scale.",
+        "Hold Cmd/Ctrl while dragging to snap.",
+        "Drag rows in the Hierarchy onto each",
+        "other to parent them.",
+        "Cmd/Ctrl: Z undo, Shift+Z redo, D duplicate,",
+        "S save, P play. Delete removes.",
+    ];
+    for line in lines {
+        let r = rows.full(16.0);
+        ui.label(r, theme::TEXT_DIM, line);
+    }
+}
+
+fn entity_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows, selected: u64) {
+    let mode = ed.mode();
+    let models = ed.files_with(&["obj"]);
+    let textures = ed.files_with(&["png"]);
+    let scripts = ed.files_with(&["py", "luau", "lua", "rs"]);
+    let mut new_script: Option<Language> = None;
+    let mut open_script: Option<String> = None;
+    let Some(e) = ed.scene.get_mut(selected) else { return };
+
+    // name and active
+    let r = rows.full(ROW);
+    let (check, name) = r.cut_left(24.0);
+    ui.checkbox(id("active"), check, &mut e.active);
+    ui.tooltip(check, "Active: inactive objects (and their children) are hidden and their scripts don't run");
+    ui.text_field(id(("name", selected)), name, &mut e.name);
+
+    rows.section(ui, "Transform");
+    let speed = if mode == Mode::TwoD { 0.02 } else { 0.01 };
+    for (label, value, s) in [
+        ("Position", &mut e.transform.position, speed),
+        ("Rotation", &mut e.transform.rotation, 0.5),
+        ("Scale", &mut e.transform.scale, 0.01),
+    ] {
+        let (l, f) = rows.row();
+        row_label(ui, l, label);
+        ui.vec3(id((label, selected)), f, value, s);
+    }
+    let (l, f) = rows.row();
+    row_label(ui, l, "");
+    if ui.button(id("reset-transform"), Rect::new(f.x, f.y, 110.0, f.h), "Reset") {
+        e.transform = Default::default();
+    }
+
+    // shape and look
+    rows.section(ui, "Shape");
+    let (l, f) = rows.row();
+    row_label(ui, l, "Mesh");
+    let mut options: Vec<String> = vec!["None".into()];
+    options.extend(PRIMITIVES.iter().map(|p| capitalise(p)));
+    options.extend(models.iter().cloned());
+    if let Some(i) = ui.dropdown(id("shape"), f, &e.shape.label(), &options) {
+        e.shape = match i {
+            0 => Shape::None,
+            i if i <= PRIMITIVES.len() => Shape::Primitive(PRIMITIVES[i - 1].into()),
+            i => Shape::Model(models[i - 1 - PRIMITIVES.len()].clone()),
+        };
+    }
+    if e.shape != Shape::None {
+        let (l, f) = rows.row();
+        row_label(ui, l, "Color");
+        ui.color(id("color"), f, &mut e.color, true);
+        let (l, f) = rows.row();
+        row_label(ui, l, "Texture");
+        let mut options: Vec<String> = vec!["None".into()];
+        options.extend(textures.iter().cloned());
+        let current = e.texture.clone().unwrap_or("None".into());
+        if let Some(i) = ui.dropdown(id("texture"), f, &current, &options) {
+            e.texture = if i == 0 { None } else { Some(textures[i - 1].clone()) };
+        }
+        let (l, f) = rows.row();
+        row_label(ui, l, "Shading");
+        let shadings = ["Lit".to_string(), "PBR".to_string(), "Unlit".to_string()];
+        let current = match e.material.shading {
+            Shading::Lit => "Lit",
+            Shading::Pbr => "PBR",
+            Shading::Unlit => "Unlit",
+        };
+        if let Some(i) = ui.dropdown(id("shading"), f, current, &shadings) {
+            e.material.shading = [Shading::Lit, Shading::Pbr, Shading::Unlit][i];
+        }
+        match e.material.shading {
+            Shading::Pbr => {
+                let (l, f) = rows.row();
+                row_label(ui, l, "Metallic");
+                ui.slider(id("metallic"), f, &mut e.material.metallic, 0.0, 1.0);
+                let (l, f) = rows.row();
+                row_label(ui, l, "Roughness");
+                ui.slider(id("roughness"), f, &mut e.material.roughness, 0.03, 1.0);
+            }
+            Shading::Lit => {
+                let (l, f) = rows.row();
+                row_label(ui, l, "Shininess");
+                ui.slider(id("shininess"), f, &mut e.material.shininess, 1.0, 256.0);
+            }
+            Shading::Unlit => {}
+        }
+        let (l, f) = rows.row();
+        row_label(ui, l, "Pixel art");
+        ui.checkbox(id("pixel"), f, &mut e.material.pixel_art);
+        ui.tooltip(f, "Keep the texture blocky instead of smoothing it");
+        let (l, f) = rows.row();
+        row_label(ui, l, "Shadows");
+        ui.checkbox(id("cast"), f, &mut e.cast_shadows);
+    }
+
+    // light
+    let mut remove_light = false;
+    if let Some(light) = &mut e.light {
+        rows.section(ui, "Light");
+        let (l, f) = rows.row();
+        row_label(ui, l, "Type");
+        let kinds = ["Point".to_string(), "Directional".to_string(), "Spot".to_string()];
+        let current = match light.kind {
+            LightKind::Point => "Point",
+            LightKind::Directional => "Directional",
+            LightKind::Spot => "Spot",
+        };
+        if let Some(i) = ui.dropdown(id("light-kind"), f, current, &kinds) {
+            light.kind = [LightKind::Point, LightKind::Directional, LightKind::Spot][i];
+        }
+        let (l, f) = rows.row();
+        row_label(ui, l, "Color");
+        let mut c = light.color.extend(1.0);
+        if ui.color(id("light-color"), f, &mut c, false) {
+            light.color = c.truncate();
+        }
+        let (l, f) = rows.row();
+        row_label(ui, l, "Intensity");
+        ui.number(id("intensity"), f, &mut light.intensity, 0.02, None);
+        light.intensity = light.intensity.max(0.0);
+        if light.kind != LightKind::Directional {
+            let (l, f) = rows.row();
+            row_label(ui, l, "Range");
+            ui.number(id("range"), f, &mut light.range, 0.05, None);
+            light.range = light.range.max(0.0);
+        }
+        if light.kind == LightKind::Spot {
+            let (l, f) = rows.row();
+            row_label(ui, l, "Inner angle");
+            ui.slider(id("inner"), f, &mut light.inner_angle, 1.0, 89.0);
+            let (l, f) = rows.row();
+            row_label(ui, l, "Outer angle");
+            ui.slider(id("outer"), f, &mut light.outer_angle, 1.0, 89.0);
+        }
+        let (l, f) = rows.row();
+        row_label(ui, l, "Shadows");
+        ui.checkbox(id("light-shadows"), f, &mut light.shadows);
+        let r = rows.full(ROW);
+        remove_light = ui.button(id("remove-light"), Rect::new(r.x, r.y, 120.0, r.h), "Remove Light");
+    }
+    if remove_light {
+        e.light = None;
+    }
+
+    // camera
+    let mut remove_camera = false;
+    if let Some(camera) = &mut e.camera {
+        rows.section(ui, "Camera");
+        let (l, f) = rows.row();
+        row_label(ui, l, "Orthographic");
+        ui.checkbox(id("ortho"), f, &mut camera.orthographic);
+        let (l, f) = rows.row();
+        if camera.orthographic {
+            row_label(ui, l, "Size");
+            ui.number(id("ortho-size"), f, &mut camera.size, 0.05, None);
+            camera.size = camera.size.max(0.1);
+        } else {
+            row_label(ui, l, "Field of view");
+            ui.slider(id("fov"), f, &mut camera.fov, 10.0, 120.0);
+        }
+        let r = rows.full(16.0);
+        ui.label(r, theme::TEXT_DIM, "The first active camera is used when playing.");
+        let r = rows.full(ROW);
+        remove_camera = ui.button(id("remove-camera"), Rect::new(r.x, r.y, 130.0, r.h), "Remove Camera");
+    }
+    if remove_camera {
+        e.camera = None;
+    }
+
+    // script
+    rows.section(ui, "Script");
+    let (l, f) = rows.row();
+    row_label(ui, l, "File");
+    let mut options: Vec<String> = vec!["None".into()];
+    options.extend(scripts.iter().cloned());
+    let current = e.script.clone().unwrap_or("None".into());
+    if let Some(i) = ui.dropdown(id("script"), f, &current, &options) {
+        e.script = if i == 0 { None } else { Some(scripts[i - 1].clone()) };
+    }
+    let r = rows.full(ROW);
+    let third = (r.w - 8.0) / 3.0;
+    if ui.button(id("new-py"), Rect::new(r.x, r.y, third, r.h), "New .py") {
+        new_script = Some(Language::Python);
+    }
+    if ui.button(id("new-luau"), Rect::new(r.x + third + 4.0, r.y, third, r.h), "New .luau") {
+        new_script = Some(Language::Luau);
+    }
+    if ui.button(id("new-rs"), Rect::new(r.x + 2.0 * (third + 4.0), r.y, third, r.h), "New .rs") {
+        new_script = Some(Language::Rust);
+    }
+    if let Some(script) = &e.script {
+        let r = rows.full(ROW);
+        if ui.button(id("open-script"), Rect::new(r.x, r.y, 140.0, r.h), "Open in Editor") {
+            open_script = Some(script.clone());
+        }
+    }
+
+    // add components
+    rows.y += 8.0;
+    let r = rows.full(ROW + 4.0);
+    let has_light = e.light.is_some();
+    let has_camera = e.camera.is_some();
+    if ui.button(id("add-component"), r, "Add Component") {
+        let mut items = Vec::new();
+        if !has_light {
+            items.push("Light".to_string());
+        }
+        if !has_camera {
+            items.push("Camera".to_string());
+        }
+        items.push("Python Script".to_string());
+        items.push("Luau Script".to_string());
+        items.push("Rust Script".to_string());
+        ui.open_menu(id("component-menu"), r, items, r.w);
+    }
+    if let Some(i) = ui.menu_result(id("component-menu")) {
+        let mut items = Vec::new();
+        if !has_light {
+            items.push("Light");
+        }
+        if !has_camera {
+            items.push("Camera");
+        }
+        items.extend(["Python Script", "Luau Script", "Rust Script"]);
+        match items[i] {
+            "Light" => e.light = Some(Light::default()),
+            "Camera" => e.camera = Some(CameraComponent { orthographic: mode == Mode::TwoD, ..Default::default() }),
+            "Python Script" => new_script = Some(Language::Python),
+            "Luau Script" => new_script = Some(Language::Luau),
+            _ => new_script = Some(Language::Rust),
+        }
+    }
+
+    let name = e.name.clone();
+    if let Some(language) = new_script {
+        if let Some(path) = ed.new_script(language, &name) {
+            if let Some(e) = ed.scene.get_mut(selected) {
+                e.script = Some(path.clone());
+            }
+            ed.open_file(&path);
+        }
+    }
+    if let Some(path) = open_script {
+        ed.open_file(&path);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Project files and console
+// ---------------------------------------------------------------------------------------------
+
+pub fn bottom(ed: &mut Editor, ui: &mut Ui, r: Rect) {
+    ui.rect(r, theme::PANEL);
+    let (header, body) = r.cut_top(26.0);
+    ui.rect(header, theme::HEADER);
+    ui.rect(Rect::new(r.x, r.y, r.w, 1.0), theme::BORDER);
+    let errors = ed.console.iter().filter(|l| l.level == Level::Error).count();
+    let console_label = if errors > 0 { format!("Console ({errors})") } else { "Console".to_string() };
+    if ui.toggle(id("tab-project"), Rect::new(header.x + 4.0, header.y + 3.0, 80.0, 20.0), "Project", ed.tab == BottomTab::Project) {
+        ed.tab = BottomTab::Project;
+    }
+    if ui.toggle(id("tab-console"), Rect::new(header.x + 88.0, header.y + 3.0, 100.0, 20.0), &console_label, ed.tab == BottomTab::Console) {
+        ed.tab = BottomTab::Console;
+    }
+    match ed.tab {
+        BottomTab::Project => project(ed, ui, header, body),
+        BottomTab::Console => console(ed, ui, header, body),
+    }
+}
+
+fn file_tag(file: &str) -> (&'static str, Vec4) {
+    let lower = file.to_lowercase();
+    if lower.ends_with(".py") {
+        ("PY", Vec4::new(0.35, 0.6, 0.95, 1.0))
+    } else if lower.ends_with(".luau") || lower.ends_with(".lua") {
+        ("LUAU", Vec4::new(0.3, 0.75, 0.95, 1.0))
+    } else if lower.ends_with(".rs") {
+        ("RS", Vec4::new(0.95, 0.5, 0.25, 1.0))
+    } else if lower.ends_with(".png") {
+        ("PNG", Vec4::new(0.6, 0.85, 0.4, 1.0))
+    } else if lower.ends_with(".obj") {
+        ("OBJ", Vec4::new(0.85, 0.7, 0.4, 1.0))
+    } else if lower.ends_with(".wscene") {
+        ("SCENE", Vec4::new(0.85, 0.5, 0.9, 1.0))
+    } else {
+        ("FILE", theme::TEXT_DIM)
+    }
+}
+
+fn project(ed: &mut Editor, ui: &mut Ui, header: Rect, body: Rect) {
+    let mut x = header.x + header.w - 4.0;
+    let mut button = |ui: &mut Ui, label: &str, w: f32| {
+        x -= w;
+        let r = Rect::new(x, header.y + 3.0, w, 20.0);
+        x -= 4.0;
+        ui.button(id(("project", label)), r, label)
+    };
+    if button(ui, "Open Folder", 90.0) {
+        if let Err(e) = crate::editor::open_with_system(&ed.project) {
+            ed.log(Level::Error, e);
+        }
+    }
+    if button(ui, "Refresh", 64.0) {
+        ed.refresh_files();
+    }
+    if button(ui, "+ Rust", 60.0) {
+        ed.new_script(Language::Rust, "script");
+    }
+    if button(ui, "+ Luau", 60.0) {
+        ed.new_script(Language::Luau, "script");
+    }
+    if button(ui, "+ Python", 70.0) {
+        ed.new_script(Language::Python, "script");
+    }
+
+    let scroll_id = id("files");
+    let offset = ui.begin_scroll(scroll_id, body);
+    let files = ed.files.clone();
+    let columns = ((body.w - 8.0) / 260.0).floor().max(1.0) as usize;
+    let col_w = (body.w - 8.0) / columns as f32;
+    let current_scene = ed.relative(&ed.scene_path);
+    for (i, file) in files.iter().enumerate() {
+        let (col, row) = (i % columns, i / columns);
+        let r = Rect::new(body.x + 4.0 + col as f32 * col_w, body.y + 4.0 + row as f32 * ROW - offset, col_w - 4.0, ROW);
+        if r.y + r.h < body.y || r.y > body.y + body.h {
+            continue;
+        }
+        let selected = ed.selected_file.as_deref() == Some(file.as_str()) || *file == current_scene;
+        if ui.selectable(id(("file", file)), r, "", selected, 0.0) {
+            ed.selected_file = Some(file.clone());
+        }
+        let (tag, color) = file_tag(file);
+        let tag_r = Rect::new(r.x + 4.0, r.y + 3.0, 44.0, r.h - 6.0);
+        ui.rect(tag_r, color.with_w(0.25));
+        ui.label_centered(tag_r, color, tag);
+        ui.label(Rect::new(r.x + 54.0, r.y, r.w - 56.0, r.h), theme::TEXT, file);
+        if ui.hover(r) && ui.e.mouse_double_clicked() {
+            open_or_assign(ed, file);
+        }
+        ui.tooltip(r, "Double-click: open a scene or script; give a selected object this texture/model");
+    }
+    let rows = files.len().div_ceil(columns);
+    ui.end_scroll(scroll_id, body, rows as f32 * ROW + 8.0);
+}
+
+fn open_or_assign(ed: &mut Editor, file: &str) {
+    let lower = file.to_lowercase();
+    if lower.ends_with(".png") || lower.ends_with(".obj") {
+        let Some(e) = ed.selected.and_then(|s| ed.scene.get_mut(s)) else {
+            ed.log(Level::Warning, format!("Select an object first to give it {file}"));
+            return;
+        };
+        if lower.ends_with(".png") {
+            e.texture = Some(file.to_string());
+        } else {
+            e.shape = Shape::Model(file.to_string());
+        }
+        return;
+    }
+    ed.open_file(file);
+}
+
+fn console(ed: &mut Editor, ui: &mut Ui, header: Rect, body: Rect) {
+    if ui.button(id("clear"), Rect::new(header.x + header.w - 64.0, header.y + 3.0, 60.0, 20.0), "Clear") {
+        ed.console.clear();
+    }
+    let lines: Vec<(Level, String)> = ed.console.iter()
+        .flat_map(|l| l.text.lines().map(move |line| (l.level, line.to_string())).collect::<Vec<_>>())
+        .collect();
+    let scroll_id = id("console");
+    let line_h = 17.0;
+    let content = lines.len() as f32 * line_h + 8.0;
+    //stay at the bottom as lines arrive
+    let max = (content - body.h).max(0.0);
+    let at_bottom = ui.s.scroll_at(scroll_id) >= max - line_h * 3.0;
+    if at_bottom {
+        ui.set_scroll(scroll_id, max);
+    }
+    let offset = ui.begin_scroll(scroll_id, body);
+    let first = ((offset - 4.0) / line_h).floor().max(0.0) as usize;
+    let visible = (body.h / line_h).ceil() as usize + 2;
+    for (i, (level, text)) in lines.iter().enumerate().skip(first).take(visible) {
+        let color = match level {
+            Level::Info => theme::TEXT,
+            Level::Warning => theme::YELLOW,
+            Level::Error => theme::RED,
+        };
+        ui.text(Vec2::new(body.x + 8.0, body.y + 4.0 + i as f32 * line_h - offset), color, text);
+    }
+    ui.end_scroll(scroll_id, body, content);
+}
+
+// ---------------------------------------------------------------------------------------------
+// While playing
+// ---------------------------------------------------------------------------------------------
+
+/// The last few console lines over the game, so script output can be seen while playing.
+pub fn play_overlay(ed: &mut Editor, ui: &mut Ui, viewport: Rect) {
+    let recent: Vec<_> = ed.console.iter().rev().take(6).cloned().collect();
+    if recent.is_empty() {
+        return;
+    }
+    let h = recent.len() as f32 * 17.0 + 8.0;
+    let r = Rect::new(viewport.x + 8.0, viewport.y + viewport.h - h - 8.0, (viewport.w * 0.6).min(700.0), h);
+    ui.rect(r, Vec4::new(0.0, 0.0, 0.0, 0.45));
+    for (i, l) in recent.iter().rev().enumerate() {
+        let color = match l.level {
+            Level::Info => theme::TEXT,
+            Level::Warning => theme::YELLOW,
+            Level::Error => theme::RED,
+        };
+        let line = l.text.lines().last().unwrap_or("");
+        ui.label(Rect::new(r.x + 6.0, r.y + 4.0 + i as f32 * 17.0, r.w - 12.0, 17.0), color, line);
+    }
+}
