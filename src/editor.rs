@@ -151,6 +151,9 @@ impl Editor {
         self.camera_2d.pivot = Vec3::ZERO;
         self.console.clear();
         self.refresh_files();
+        if !self.player {
+            self.write_editor_support();
+        }
         self.hub = None;
         if !self.player {
             project::remember(&self.project);
@@ -686,8 +689,46 @@ impl Editor {
             self.open_scene(path);
             return;
         }
+        let code = ["py", "luau", "lua", "rs", "txt", "md", "json", "toml"];
+        let is_code = path.extension().is_some_and(|x| code.contains(&x.to_string_lossy().to_lowercase().as_str()));
+        if is_code {
+            self.write_editor_support();
+            match open_in_vscode(&self.project, &path) {
+                Ok(()) => return,
+                Err(e) => self.log(Level::Warning, e),
+            }
+        }
         if let Err(e) = open_with_system(&path) {
             self.log(Level::Error, e);
+        }
+    }
+
+    /// Type definitions and VS Code settings, so scripts get completion and no warnings about
+    /// the `wrath` API. The type files are refreshed each time; settings are only made once.
+    pub fn write_editor_support(&mut self) {
+        let types = self.project.join(".wrath").join("types");
+        let vscode = self.project.join(".vscode");
+        let _ = std::fs::create_dir_all(&types);
+        let _ = std::fs::create_dir_all(&vscode);
+        let _ = std::fs::write(types.join("wrath.d.luau"), include_str!("scripting/templates/types/wrath.d.luau"));
+        let _ = std::fs::write(types.join("wrath.pyi"), include_str!("scripting/templates/types/wrath.pyi"));
+        let settings = vscode.join("settings.json");
+        if !settings.exists() {
+            let _ = std::fs::write(settings, r#"{
+    "luau-lsp.types.definitionFiles": [".wrath/types/wrath.d.luau"],
+    "luau-lsp.platform.type": "standard",
+    "luau-lsp.sourcemap.enabled": false,
+    "python.analysis.stubPath": ".wrath/types",
+    "files.exclude": { "build": true, ".wrath/rust_scripts/target": true }
+}
+"#);
+        }
+        let extensions = vscode.join("extensions.json");
+        if !extensions.exists() {
+            let _ = std::fs::write(extensions, r#"{
+    "recommendations": ["JohnnyMorganz.luau-lsp", "ms-python.python", "rust-lang.rust-analyzer"]
+}
+"#);
         }
     }
 
@@ -820,7 +861,7 @@ impl Editor {
         std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
         let exe_name = if cfg!(windows) { format!("{name}.exe") } else { name.clone() };
         std::fs::copy(&exe, bin_dir.join(&exe_name)).map_err(|e| format!("Couldn't copy the player: {e}"))?;
-        copy_dir(&self.project, &data_dir, &["build", ".wrath", "target"])?;
+        copy_dir(&self.project, &data_dir, &["build", ".wrath", ".vscode", "target"])?;
         //the scene this build starts with
         let start = if self.project.join(&self.settings.start_scene).exists() { self.settings.start_scene.clone() } else { self.relative(&self.scene_path) };
         std::fs::write(data_dir.join("game.json"), format!("{{\"scene\": {start:?}}}")).map_err(|e| e.to_string())?;
@@ -883,6 +924,41 @@ fn copy_dir(from: &Path, to: &Path, skip: &[&str]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Opens `file` in VS Code with the project as its workspace (so settings and types apply).
+pub fn open_in_vscode(project: &Path, file: &Path) -> Result<(), String> {
+    //an app started from the Dock or Finder doesn't get the shell's PATH, so look in the usual places too
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).map(|d| d.join(if cfg!(windows) { "code.cmd" } else { "code" })).collect())
+        .unwrap_or_default();
+    candidates.extend([
+        PathBuf::from("/opt/homebrew/bin/code"),
+        PathBuf::from("/usr/local/bin/code"),
+        PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+        home.join("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+        PathBuf::from("/usr/bin/code"),
+        PathBuf::from("/snap/bin/code"),
+        home.join("AppData/Local/Programs/Microsoft VS Code/bin/code.cmd"),
+    ]);
+    if let Some(code) = candidates.into_iter().find(|c| c.is_file()) {
+        let mut command = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C").arg(code);
+            c
+        } else {
+            std::process::Command::new(code)
+        };
+        return command.arg(project).arg("-g").arg(file).spawn().map(drop).map_err(|e| format!("Couldn't start VS Code: {e}"));
+    }
+    if cfg!(target_os = "macos") {
+        let ok = std::process::Command::new("open").args(["-a", "Visual Studio Code"]).arg(project).arg(file).status().is_ok_and(|s| s.success());
+        if ok {
+            return Ok(());
+        }
+    }
+    Err("VS Code isn't installed (or its `code` command isn't set up), so the file opens in the system's default app".into())
 }
 
 pub fn open_with_system(path: &Path) -> Result<(), String> {
