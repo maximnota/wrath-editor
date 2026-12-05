@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
-use wrath_game_engine::{self as w, Engine, Key, MouseButton, Rect};
+use wrath_game_engine::{Engine, Key, MouseButton, Rect};
 
 use crate::scene::{EntityId, Mode, Scene, Shape};
 use crate::ui::{theme, Ui};
@@ -66,7 +66,9 @@ impl EditorCamera {
 
     /// Right-drag looks around (WASD/QE fly while it's held), middle-drag or Alt+right pans,
     /// Alt+left-drag orbits, the wheel zooms. In 2D any drag but the left one pans.
-    pub fn control(&mut self, engine: &Engine, mode: Mode, hovering: bool, dt: f32) {
+    /// Mouse and keyboard control of the view. `keys`: the view has keyboard focus (it was
+    /// clicked last and nothing is being typed), so WASD/arrows move it without a mouse button.
+    pub fn control(&mut self, engine: &Engine, mode: Mode, hovering: bool, keys: bool, dt: f32) {
         let delta = engine.mouse_delta();
         let wheel = if hovering { engine.mouse_wheel().y } else { 0.0 };
         let alt = engine.key_held(Key::LEFT_ALT) || engine.key_held(Key::RIGHT_ALT);
@@ -74,11 +76,24 @@ impl EditorCamera {
         let middle = engine.mouse_held(MouseButton::Middle);
         let left = engine.mouse_held(MouseButton::Left);
         let window_h = engine.window_size().y;
+        let held = |a: Key, b: Key| engine.key_held(a) || engine.key_held(b);
+        let fast = if engine.key_held(Key::LEFT_SHIFT) || engine.key_held(Key::RIGHT_SHIFT) { 3.0 } else { 1.0 };
+        let keys = keys || right;
         match mode {
             Mode::TwoD => {
                 if right || middle {
                     let units = self.size / window_h;
                     self.pivot += Vec3::new(-delta.x * units, delta.y * units, 0.0);
+                }
+                if keys {
+                    let mut pan = Vec3::ZERO;
+                    if held(Key::W, Key::UP) { pan.y += 1.0; }
+                    if held(Key::S, Key::DOWN) { pan.y -= 1.0; }
+                    if held(Key::D, Key::RIGHT) { pan.x += 1.0; }
+                    if held(Key::A, Key::LEFT) { pan.x -= 1.0; }
+                    self.pivot += pan.normalize_or_zero() * self.size * 0.8 * fast * dt;
+                    if engine.key_held(Key::E) { self.size = (self.size * (1.0 - 1.5 * dt)).max(0.5); }
+                    if engine.key_held(Key::Q) { self.size = (self.size * (1.0 + 1.5 * dt)).min(500.0); }
                 }
                 if wheel != 0.0 {
                     self.size = (self.size * (1.0 - wheel * 0.1)).clamp(0.5, 500.0);
@@ -100,16 +115,17 @@ impl EditorCamera {
                     self.yaw += delta.x * 0.25;
                     self.pitch = (self.pitch - delta.y * 0.25).clamp(-89.0, 89.0);
                     self.pivot = position + self.forward() * self.distance;
-                    let mut fly = Vec3::ZERO;
+                }
+                if keys {
                     let fwd = self.forward();
                     let side = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
-                    if engine.key_held(Key::W) { fly += fwd; }
-                    if engine.key_held(Key::S) { fly -= fwd; }
-                    if engine.key_held(Key::D) { fly += side; }
-                    if engine.key_held(Key::A) { fly -= side; }
+                    let mut fly = Vec3::ZERO;
+                    if held(Key::W, Key::UP) { fly += fwd; }
+                    if held(Key::S, Key::DOWN) { fly -= fwd; }
+                    if held(Key::D, Key::RIGHT) { fly += side; }
+                    if held(Key::A, Key::LEFT) { fly -= side; }
                     if engine.key_held(Key::E) { fly += Vec3::Y; }
                     if engine.key_held(Key::Q) { fly -= Vec3::Y; }
-                    let fast = if engine.key_held(Key::LEFT_SHIFT) { 3.0 } else { 1.0 };
                     self.pivot += fly.normalize_or_zero() * (4.0 + self.distance) * fast * dt;
                 }
                 if wheel != 0.0 {
@@ -511,40 +527,4 @@ pub fn draw_icons(ui: &mut Ui, scene: &Scene, selected: Option<EntityId>) {
             }
         }
     }
-}
-
-/// A grid of thin lines as one engine object, for 3D (on the ground) or 2D (facing the camera).
-pub fn make_grid(engine: &mut Engine, two_d: bool) -> Result<w::ObjectId, String> {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let half = 50;
-    let up = if two_d { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-    let mut line = |a: Vec3, b: Vec3, width: f32| {
-        let along = (b - a).normalize();
-        let side = if two_d { along.cross(Vec3::Z) } else { along.cross(Vec3::Y) } * width / 2.0;
-        let base = vertices.len() as u32;
-        for p in [a - side, b - side, b + side, a + side] {
-            vertices.push(w::Vertex::new(p.to_array(), up, [0.0, 0.0]));
-        }
-        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3, base, base + 2, base + 1, base, base + 3, base + 2]);
-    };
-    for i in -half..=half {
-        let f = i as f32;
-        let width = if i == 0 { 0.04 } else if i % 10 == 0 { 0.03 } else { 0.015 };
-        let h = half as f32;
-        if two_d {
-            line(Vec3::new(f, -h, 0.0), Vec3::new(f, h, 0.0), width);
-            line(Vec3::new(-h, f, 0.0), Vec3::new(h, f, 0.0), width);
-        } else {
-            line(Vec3::new(f, 0.0, -h), Vec3::new(f, 0.0, h), width);
-            line(Vec3::new(-h, 0.0, f), Vec3::new(h, 0.0, f), width);
-        }
-    }
-    let white = engine.white_texture();
-    let id = engine.add_object((vertices, indices), white, Some(Vec4::new(0.42, 0.44, 0.48, 1.0)))?;
-    let o = engine.object(id);
-    o.material.shading = w::Shading::Unlit;
-    o.cast_shadows = false;
-    o.transform.position = if two_d { Vec3::new(0.0, 0.0, -5.0) } else { Vec3::new(0.0, 0.003, 0.0) };
-    Ok(id)
 }

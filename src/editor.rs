@@ -7,6 +7,8 @@ use std::sync::mpsc::Receiver;
 use glam::{Vec2, Vec3, Vec4};
 use wrath_game_engine::{self as w, Engine, FontId, Key, MouseButton, Rect};
 
+use crate::hub::Hub;
+use crate::project::{self, ProjectSettings};
 use crate::scene::{Entity, EntityId, Mode, Scene};
 use crate::scripting::{self, Input, Language, Level, Log, Scripts, World};
 use crate::sync::{self, Sync};
@@ -54,30 +56,29 @@ pub struct Editor {
     pub files: Vec<String>,
     files_checked: f32,
     pub bounds: HashMap<String, (Vec3, Vec3)>,
-    grid_3d: Option<w::ObjectId>,
-    grid_2d: Option<w::ObjectId>,
     pub hierarchy_drag: Option<(EntityId, Vec2, bool)>,
     pub selected_file: Option<String>,
     pub status: Option<(String, f32)>,
     fps: (f32, u32, f32),
     pub player: bool,
     clicked_on_viewport: bool,
+    /// The 3D/2D view was clicked last, so the keyboard moves the camera.
+    pub viewport_focused: bool,
+    pub settings: ProjectSettings,
+    /// The start screen, while no project is open.
+    pub hub: Option<Hub>,
+    /// Asking whether to save before leaving the project.
+    pub confirm_close: bool,
 }
 
 impl Editor {
-    pub fn new(engine: &mut Engine, project: PathBuf, player: bool) -> Result<Self, String> {
+    /// Opens `project`, or shows the start screen when there's none.
+    pub fn new(engine: &mut Engine, project: Option<PathBuf>, player: bool) -> Result<Self, String> {
         let font = crate::ui::load_font(engine)?;
-        ensure_project(&project)?;
-        let scene_path = project.join("scenes").join("main.wscene");
-        let scene = load_scene(&scene_path).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            Scene::new_3d()
-        });
-        let grid_3d = (!player).then(|| viewport::make_grid(engine, false).ok()).flatten();
-        let grid_2d = (!player).then(|| viewport::make_grid(engine, true).ok()).flatten();
+        let scene = Scene::default();
         let mut editor = Self {
-            project,
-            scene_path,
+            project: PathBuf::new(),
+            scene_path: PathBuf::new(),
             saved: scene.clone(),
             last: scene.clone(),
             scene,
@@ -98,18 +99,88 @@ impl Editor {
             files: Vec::new(),
             files_checked: -10.0,
             bounds: HashMap::new(),
-            grid_3d,
-            grid_2d,
             hierarchy_drag: None,
             selected_file: None,
             status: None,
             fps: (0.0, 0, 0.0),
             player,
             clicked_on_viewport: false,
+            viewport_focused: false,
+            settings: ProjectSettings::default(),
+            hub: None,
+            confirm_close: false,
         };
-        editor.camera_2d.pivot = Vec3::ZERO;
-        editor.log(Level::Info, format!("Opened {}", editor.project.display()));
+        match project {
+            Some(path) => {
+                if let Err(e) = editor.open_project(path) {
+                    if player {
+                        return Err(e);
+                    }
+                    let mut hub = Hub::new();
+                    hub.error = Some(e);
+                    editor.hub = Some(hub);
+                }
+            }
+            None => editor.hub = Some(Hub::new()),
+        }
         Ok(editor)
+    }
+
+    /// Opens a project folder. An empty or missing folder becomes a new 3D project.
+    pub fn open_project(&mut self, path: PathBuf) -> Result<(), String> {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if !project::is_project(&path) {
+            let empty = !path.exists() || std::fs::read_dir(&path).map(|mut d| d.next().is_none()).unwrap_or(false);
+            if !empty {
+                return Err(format!("{} isn't a Wrath project", path.display()));
+            }
+            project::fill(&path, &project::folder_name(&path), Mode::ThreeD)?;
+        }
+        self.stop_play();
+        self.settings = ProjectSettings::load(&path);
+        if !path.join(project::SETTINGS_FILE).exists() {
+            let _ = self.settings.save(&path);
+        }
+        self.project = path;
+        let start = self.project.join(&self.settings.start_scene);
+        let start = if start.exists() { start } else { self.project.join("scenes").join("main.wscene") };
+        self.scene_path = PathBuf::new();
+        self.open_scene(start);
+        self.camera = EditorCamera::default();
+        self.camera_2d = EditorCamera::default();
+        self.camera_2d.pivot = Vec3::ZERO;
+        self.console.clear();
+        self.refresh_files();
+        self.hub = None;
+        if !self.player {
+            project::remember(&self.project);
+            self.log(Level::Info, format!("Opened {}", self.project.display()));
+        }
+        Ok(())
+    }
+
+    /// Back to the start screen, asking about unsaved changes first.
+    pub fn close_project(&mut self) {
+        if self.dirty() && !self.confirm_close {
+            self.confirm_close = true;
+            return;
+        }
+        self.confirm_close = false;
+        self.stop_play();
+        self.compiling = None;
+        self.scene = Scene::default();
+        self.saved = self.scene.clone();
+        self.last = self.scene.clone();
+        self.undo.clear();
+        self.redo.clear();
+        self.selected = None;
+        self.hub = Some(Hub::new());
+    }
+
+    pub fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save(&self.project) {
+            self.log(Level::Error, e);
+        }
     }
 
     pub fn log(&mut self, level: Level, text: impl Into<String>) {
@@ -158,6 +229,10 @@ impl Editor {
             }
             return;
         }
+        if self.hub.is_some() {
+            self.hub_frame(engine);
+            return;
+        }
         if engine.time() - self.files_checked > 2.0 {
             self.refresh_files();
             self.files_checked = engine.time();
@@ -186,14 +261,17 @@ impl Editor {
             let hovering = viewport_rect.contains(mouse);
             if engine.mouse_pressed(MouseButton::Right) || engine.mouse_pressed(MouseButton::Middle) || engine.mouse_pressed(MouseButton::Left) {
                 self.clicked_on_viewport = hovering && !self.ui.typing();
+                self.viewport_focused = hovering && self.ui.popup.is_none();
             }
+            let modifier = [Key::LEFT_GUI, Key::RIGHT_GUI, Key::LEFT_CTRL, Key::RIGHT_CTRL].iter().any(|&k| engine.key_held(k));
+            let keys = self.viewport_focused && !self.ui.typing() && !modifier;
             let any_held = engine.mouse_held(MouseButton::Right) || engine.mouse_held(MouseButton::Middle) || engine.mouse_held(MouseButton::Left);
             if !any_held && !hovering {
                 self.clicked_on_viewport = false;
             }
-            let drive = self.clicked_on_viewport || hovering;
+            let drive = self.clicked_on_viewport || hovering || keys;
             if drive && self.ui.popup.is_none() {
-                self.cam().control(engine, mode, hovering, dt);
+                self.cam().control(engine, mode, hovering, keys, dt);
             }
             let cam = match mode {
                 Mode::ThreeD => &self.camera,
@@ -221,7 +299,9 @@ impl Editor {
         let mut ui_state = std::mem::take(&mut self.ui);
         {
             let mut ui = Ui::new(engine, &mut ui_state, font);
-            if self.play.is_none() {
+            if self.confirm_close {
+                crate::panels::confirm_close(self, &mut ui, full);
+            } else if self.play.is_none() {
                 self.viewport_ui(&mut ui, viewport_rect);
                 crate::panels::left(self, &mut ui, Rect::new(0.0, TOOLBAR, LEFT, window.y - TOOLBAR));
                 crate::panels::right(self, &mut ui, Rect::new(window.x - RIGHT, TOOLBAR, RIGHT, window.y - TOOLBAR));
@@ -229,8 +309,10 @@ impl Editor {
             } else {
                 crate::panels::play_overlay(self, &mut ui, viewport_rect);
             }
-            crate::panels::toolbar(self, &mut ui, toolbar);
-            self.shortcuts(&mut ui);
+            if !self.confirm_close {
+                crate::panels::toolbar(self, &mut ui, toolbar);
+                self.shortcuts(&mut ui);
+            }
             ui.finish();
         }
         self.ui = ui_state;
@@ -246,6 +328,29 @@ impl Editor {
             if self.dirty() { " *" } else { "" }
         );
         engine.set_window_title(&title);
+    }
+
+    fn hub_frame(&mut self, engine: &mut Engine) {
+        self.sync.apply(engine, &self.project, &Scene::default());
+        engine.grid.visible = false;
+        let window = engine.window_size();
+        let font = self.font;
+        let mut ui_state = std::mem::take(&mut self.ui);
+        let chosen = {
+            let mut ui = Ui::new(engine, &mut ui_state, font);
+            let chosen = self.hub.as_mut().and_then(|hub| hub.draw(&mut ui, Rect::new(0.0, 0.0, window.x, window.y)));
+            ui.finish();
+            chosen
+        };
+        self.ui = ui_state;
+        engine.set_window_title("Wrath");
+        if let Some(path) = chosen {
+            if let Err(e) = self.open_project(path) {
+                if let Some(hub) = &mut self.hub {
+                    hub.error = Some(e);
+                }
+            }
+        }
     }
 
     fn count_fps(&mut self, dt: f32) {
@@ -268,13 +373,26 @@ impl Editor {
     }
 
     fn show_grid(&mut self, engine: &mut Engine) {
-        let editing = self.play.is_none();
-        let mode = self.mode();
-        if let Some(g) = self.grid_3d {
-            engine.object(g).visible = editing && mode == Mode::ThreeD;
-        }
-        if let Some(g) = self.grid_2d {
-            engine.object(g).visible = editing && mode == Mode::TwoD;
+        let grid = &mut engine.grid;
+        grid.visible = self.play.is_none() && !self.player;
+        match self.mode() {
+            Mode::ThreeD => {
+                let height = self.camera.position(Mode::ThreeD).y.abs();
+                grid.plane = w::GridPlane::XZ;
+                grid.behind = false;
+                grid.color = Vec4::new(0.2, 0.21, 0.24, 0.6);
+                grid.x_axis = Vec4::new(0.9, 0.3, 0.3, 0.9);
+                grid.other_axis = Vec4::new(0.3, 0.5, 1.0, 0.9);
+                grid.fade_distance = (height * 40.0).max(80.0);
+            }
+            Mode::TwoD => {
+                grid.plane = w::GridPlane::XY;
+                grid.behind = true;
+                grid.color = Vec4::new(1.0, 1.0, 1.0, 0.18);
+                grid.x_axis = Vec4::new(0.95, 0.35, 0.35, 0.8);
+                grid.other_axis = Vec4::new(0.4, 0.9, 0.4, 0.8);
+                grid.fade_distance = 0.0;
+            }
         }
     }
 
@@ -293,13 +411,16 @@ impl Editor {
         }
         //drag a file from the project panel into the view
         let help = match self.mode() {
-            Mode::ThreeD => "Right-drag: look + WASD/QE fly   Middle-drag: pan   Wheel: zoom   F: frame selected",
-            Mode::TwoD => "Right/middle-drag: pan   Wheel: zoom   F: frame selected",
+            Mode::ThreeD => "Click the view, then WASD/arrows move, Q/E down/up, Shift faster   Right-drag: look   Middle-drag: pan   Wheel: zoom   F: frame selected",
+            Mode::TwoD => "Click the view, then WASD/arrows pan, Q/E zoom   Right/middle-drag: pan   Wheel: zoom   F: frame selected",
         };
         let at = Vec2::new(viewport_rect.x + 8.0, viewport_rect.y + viewport_rect.h - 20.0);
         let width = ui.e.ui_text_width(ui.font, crate::ui::TEXT_SIZE, help);
         ui.e.ui_rect(Rect::new(at.x - 4.0, at.y - 3.0, width + 8.0, 20.0), Vec4::new(0.0, 0.0, 0.0, 0.45));
         ui.text(at, theme::TEXT.with_w(0.85), help);
+        if self.viewport_focused {
+            ui.outline(viewport_rect, theme::ACCENT.with_w(0.7));
+        }
     }
 
     fn ui_free(&self, ui: &Ui) -> bool {
@@ -332,13 +453,13 @@ impl Editor {
             self.duplicate_selected();
         } else if !m && !flying {
             let e = &*ui.e;
-            if e.key_pressed(Key::Q) {
+            if e.key_pressed(Key::NUM_1) {
                 self.tool = Tool::View;
-            } else if e.key_pressed(Key::W) {
+            } else if e.key_pressed(Key::NUM_2) {
                 self.tool = Tool::Move;
-            } else if e.key_pressed(Key::E) {
+            } else if e.key_pressed(Key::NUM_3) {
                 self.tool = Tool::Rotate;
-            } else if e.key_pressed(Key::R) {
+            } else if e.key_pressed(Key::NUM_4) {
                 self.tool = Tool::Scale;
             } else if f {
                 self.frame_selected();
@@ -452,7 +573,9 @@ impl Editor {
 
     pub fn open_scene(&mut self, path: PathBuf) {
         match load_scene(&path) {
-            Ok(scene) => {
+            Ok(mut scene) => {
+                //every scene in a project is 2D or 3D, as the project settings say
+                scene.settings.mode = self.settings.mode;
                 self.scene = scene;
                 self.saved = self.scene.clone();
                 self.last = self.scene.clone();
@@ -466,7 +589,8 @@ impl Editor {
     }
 
     /// A new scene file next to the others, made from a starting scene.
-    pub fn new_scene(&mut self, engine: &Engine, two_d: bool) {
+    pub fn new_scene(&mut self, engine: &Engine) {
+        let two_d = self.settings.mode == Mode::TwoD;
         let dir = self.project.join("scenes");
         let mut n = 1;
         let path = loop {
@@ -680,7 +804,8 @@ impl Editor {
 
     fn build_now(&mut self) -> Result<(), String> {
         let _ = save_scene(&self.scene_path, &self.scene).map(|()| self.saved = self.scene.clone());
-        let name = self.project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Game".into());
+        let name: String = self.settings.name.chars().filter(|c| !matches!(c, '/' | '\\' | ':')).collect();
+        let name = if name.trim().is_empty() { project::folder_name(&self.project) } else { name.trim().to_string() };
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let build = self.project.join("build");
         let (bin_dir, data_dir) = if cfg!(target_os = "macos") {
@@ -697,12 +822,14 @@ impl Editor {
         std::fs::copy(&exe, bin_dir.join(&exe_name)).map_err(|e| format!("Couldn't copy the player: {e}"))?;
         copy_dir(&self.project, &data_dir, &["build", ".wrath", "target"])?;
         //the scene this build starts with
-        let start = self.relative(&self.scene_path);
+        let start = if self.project.join(&self.settings.start_scene).exists() { self.settings.start_scene.clone() } else { self.relative(&self.scene_path) };
         std::fs::write(data_dir.join("game.json"), format!("{{\"scene\": {start:?}}}")).map_err(|e| e.to_string())?;
 
         //Rust scripts: compile now and ship the library
         let rust: Vec<String> = {
-            let mut v: Vec<String> = self.scene.entities.iter().filter_map(|e| e.script.clone()).filter(|s| Language::of(s) == Some(Language::Rust)).collect();
+            //from every scene, since the game can load any of them
+            let scenes: Vec<Scene> = self.files_with(&["wscene"]).iter().filter_map(|f| load_scene(&self.project.join(f)).ok()).collect();
+            let mut v: Vec<String> = scenes.iter().chain([&self.scene]).flat_map(|s| s.entities.iter()).filter_map(|e| e.script.clone()).filter(|s| Language::of(s) == Some(Language::Rust)).collect();
             v.sort();
             v.dedup();
             v
@@ -791,27 +918,3 @@ pub fn save_scene(path: &Path, scene: &Scene) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("Couldn't save {}: {e}", path.display()))
 }
 
-/// Makes a new project folder with a starter scene and one script of each kind.
-fn ensure_project(project: &Path) -> Result<(), String> {
-    let scene = project.join("scenes").join("main.wscene");
-    if scene.exists() {
-        return Ok(());
-    }
-    for dir in ["scenes", "scripts", "assets"] {
-        std::fs::create_dir_all(project.join(dir)).map_err(|e| format!("Couldn't make {}: {e}", project.join(dir).display()))?;
-    }
-    let mut demo = Scene::new_3d();
-    if let Some(cube) = demo.entities.iter_mut().find(|e| e.name == "Cube") {
-        cube.script = Some("scripts/spin.luau".into());
-    }
-    std::fs::write(project.join("scripts").join("spin.luau"), include_str!("scripting/templates/spin.luau")).map_err(|e| e.to_string())?;
-    save_scene(&scene, &demo)?;
-    let mut platformer = Scene::new_2d();
-    if let Some(player) = platformer.entities.iter_mut().find(|e| e.name == "Player") {
-        player.script = Some("scripts/platformer.luau".into());
-    }
-    std::fs::write(project.join("scripts").join("platformer.luau"), include_str!("scripting/templates/platformer.luau")).map_err(|e| e.to_string())?;
-    save_scene(&project.join("scenes").join("platformer_2d.wscene"), &platformer)?;
-    std::fs::write(project.join("README.txt"), include_str!("scripting/templates/project_readme.txt")).map_err(|e| e.to_string())?;
-    Ok(())
-}

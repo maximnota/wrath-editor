@@ -1,14 +1,17 @@
 //! The Wrath editor: a scene editor for the Wrath engine, drawn with the engine itself.
 //!
-//!   wrath-editor [project folder]     edit a project (made if it doesn't exist)
+//!   wrath-editor                      the project screen: make or open a project
+//!   wrath-editor [project folder]     edit a project (made if the folder is empty or missing)
 //!   wrath-editor --play <project>     run a project's game without the editor
 //!
 //! A game made with Build is this same program next to a copy of the project; it notices the
 //! project and plays it.
 
 mod editor;
+mod hub;
 mod names;
 mod panels;
+mod project;
 mod scene;
 mod scripting;
 mod sync;
@@ -29,11 +32,6 @@ fn built_game() -> Option<PathBuf> {
         .find(|p| p.join("game.json").exists())
 }
 
-fn default_project() -> PathBuf {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join("Documents").join("Wrath Projects").join("My Game")
-}
-
 fn start_scene(project: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(project.join("game.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -47,20 +45,17 @@ fn main() -> Result<(), String> {
     } else if args.first().map(String::as_str) == Some("--play") {
         (PathBuf::from(args.get(1).ok_or("usage: wrath-editor --play <project folder>")?), true)
     } else {
-        (args.first().map(PathBuf::from).unwrap_or_else(default_project), false)
+        (args.first().map(PathBuf::from).unwrap_or_default(), false)
     };
     let project = std::path::absolute(&project).unwrap_or(project);
-
-    let title = if player {
-        project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Wrath".into())
-    } else {
-        "Wrath Editor".into()
-    };
+    let title = if player { project::ProjectSettings::load(&project).name } else { "Wrath".into() };
     let mut engine = Engine::new(&title, 1600, 960, Vec4::splat(0.25))?;
     engine.show_fps = false;
     engine.show_splash = player;
 
-    let mut editor = editor::Editor::new(&mut engine, project.clone(), player)?;
+    //no project given: the editor starts on its project screen
+    let given = (!project.as_os_str().is_empty() && project != std::path::absolute("").unwrap_or_default()).then(|| project.clone());
+    let mut editor = editor::Editor::new(&mut engine, given, player)?;
     if player {
         if let Some(scene) = start_scene(&project) {
             editor.open_scene(scene);
@@ -130,6 +125,16 @@ fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u3
         "shot" => engine.save_screenshot(rest),
         "undo" => editor.undo(),
         "build" => editor.build_game(engine),
+        "close" => editor.close_project(),
+        "new_project" => {
+            let (path, mode) = rest.rsplit_once(' ').unwrap_or((rest, "3d"));
+            let path = std::path::Path::new(path);
+            let mode = if mode == "2d" { scene::Mode::TwoD } else { scene::Mode::ThreeD };
+            match project::create(path.parent().unwrap(), &project::folder_name(path), mode).and_then(|p| editor.open_project(p)) {
+                Ok(()) => {}
+                Err(e) => println!("[test] {e}"),
+            }
+        }
         "move" => {
             if let Some(e) = editor.selected.and_then(|id| editor.scene.get_mut(id)) {
                 e.transform.position.x += rest.parse::<f32>().unwrap_or(1.0);

@@ -39,15 +39,16 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     // file menu
     let file = next(52.0);
     if ui.button(id("file"), file, "File") {
-        let items = ["New 3D Scene", "New 2D Scene", "Save   (Cmd/Ctrl+S)", "Build Game", "Show Project Folder"];
-        ui.open_menu(id("file-menu"), file, items.map(String::from).to_vec(), 180.0);
+        let items = ["New / Open Project...", "New Scene", "Save   (Cmd/Ctrl+S)", "Project Settings", "Build Game", "Show Project Folder"];
+        ui.open_menu(id("file-menu"), file, items.map(String::from).to_vec(), 200.0);
     }
     if let Some(i) = ui.menu_result(id("file-menu")) {
         match i {
-            0 => ed.new_scene(ui.e, false),
-            1 => ed.new_scene(ui.e, true),
+            0 => ed.close_project(),
+            1 => ed.new_scene(ui.e),
             2 => ed.save(ui.e),
-            3 => ed.build_game(ui.e),
+            3 => ed.selected = None,
+            4 => ed.build_game(ui.e),
             _ => {
                 if let Err(e) = crate::editor::open_with_system(&ed.project) {
                     ed.log(Level::Error, e);
@@ -59,7 +60,7 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
 
     let playing = ed.play.is_some();
     if !playing {
-        for (tool, label, key) in [(Tool::View, "View", "Q"), (Tool::Move, "Move", "W"), (Tool::Rotate, "Rotate", "E"), (Tool::Scale, "Scale", "R")] {
+        for (tool, label, key) in [(Tool::View, "View", "1"), (Tool::Move, "Move", "2"), (Tool::Rotate, "Rotate", "3"), (Tool::Scale, "Scale", "4")] {
             let b = next(58.0);
             if ui.toggle(id(("tool", label)), b, label, ed.tool == tool) {
                 ed.tool = tool;
@@ -67,16 +68,11 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             ui.tooltip(b, &format!("{label} tool ({key})"));
         }
         let _ = next(6.0);
-        let mode = ed.scene.settings.mode;
-        let b = next(40.0);
-        if ui.toggle(id("3d"), b, "3D", mode == Mode::ThreeD) {
-            ed.scene.settings.mode = Mode::ThreeD;
+        let b = next(76.0);
+        if ui.toggle(id("settings"), b, "Settings", ed.selected.is_none()) {
+            ed.selected = None;
         }
-        let b = next(40.0);
-        if ui.toggle(id("2d"), b, "2D", mode == Mode::TwoD) {
-            ed.scene.settings.mode = Mode::TwoD;
-        }
-        ui.tooltip(b, "2D: an orthographic view of the XY plane; new shapes are unlit sprites");
+        ui.tooltip(b, "Project and scene settings: 2D or 3D, the start scene, background, lighting...");
     }
 
     // play controls in the middle
@@ -315,7 +311,7 @@ fn row_label(ui: &mut Ui, r: Rect, text: &str) {
 }
 
 pub fn right(ed: &mut Editor, ui: &mut Ui, r: Rect) {
-    let title = if ed.selected.is_some() { "Inspector" } else { "Scene Settings" };
+    let title = if ed.selected.is_some() { "Inspector" } else { "Settings" };
     let body = panel(ui, r, title);
     let scroll_id = id("inspector");
     let offset = ui.begin_scroll(scroll_id, body);
@@ -329,15 +325,38 @@ pub fn right(ed: &mut Editor, ui: &mut Ui, r: Rect) {
 }
 
 fn scene_settings(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
-    let s = &mut ed.scene.settings;
-    rows.section(ui, "Scene");
+    rows.section(ui, "Project");
+    let (l, f) = rows.row();
+    row_label(ui, l, "Name");
+    let mut name = ed.settings.name.clone();
+    if ui.text_field(id("project-name"), f, &mut name) {
+        ed.settings.name = name;
+        ed.save_settings();
+    }
     let (l, f) = rows.row();
     row_label(ui, l, "Mode");
     let modes = ["3D".to_string(), "2D".to_string()];
-    let current = if s.mode == Mode::ThreeD { "3D" } else { "2D" };
+    let current = if ed.settings.mode == Mode::ThreeD { "3D" } else { "2D" };
     if let Some(i) = ui.dropdown(id("mode"), f, current, &modes) {
-        s.mode = if i == 0 { Mode::ThreeD } else { Mode::TwoD };
+        let mode = if i == 0 { Mode::ThreeD } else { Mode::TwoD };
+        if mode != ed.settings.mode {
+            ed.settings.mode = mode;
+            ed.scene.settings.mode = mode;
+            ed.save_settings();
+        }
     }
+    ui.tooltip(l, "Every scene in the project is 2D (an orthographic view of the XY plane) or 3D");
+    let (l, f) = rows.row();
+    row_label(ui, l, "Start scene");
+    let scenes = ed.files_with(&["wscene"]);
+    if let Some(i) = ui.dropdown(id("start-scene"), f, &ed.settings.start_scene.clone(), &scenes) {
+        ed.settings.start_scene = scenes[i].clone();
+        ed.save_settings();
+    }
+    ui.tooltip(l, "The scene a built game starts with");
+
+    let s = &mut ed.scene.settings;
+    rows.section(ui, "Scene");
     let (l, f) = rows.row();
     row_label(ui, l, "Background");
     let mut bg = s.background.extend(1.0);
@@ -368,6 +387,8 @@ fn scene_settings(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
         "Hold Cmd/Ctrl while dragging to snap.",
         "Drag rows in the Hierarchy onto each",
         "other to parent them.",
+        "Click the view, then WASD/arrows to move",
+        "the camera; Q/E down/up. 1-4 pick tools.",
         "Cmd/Ctrl: Z undo, Shift+Z redo, D duplicate,",
         "S save, P play. Delete removes.",
     ];
@@ -790,5 +811,29 @@ pub fn play_overlay(ed: &mut Editor, ui: &mut Ui, viewport: Rect) {
         };
         let line = l.text.lines().last().unwrap_or("");
         ui.label(Rect::new(r.x + 6.0, r.y + 4.0 + i as f32 * 17.0, r.w - 12.0, 17.0), color, line);
+    }
+}
+
+/// "Save changes?" before leaving the project.
+pub fn confirm_close(ed: &mut Editor, ui: &mut Ui, window: Rect) {
+    ui.rect(window, glam::Vec4::new(0.0, 0.0, 0.0, 0.5));
+    let r = Rect::new(window.x + (window.w - 420.0) / 2.0, window.y + (window.h - 150.0) / 2.0, 420.0, 150.0);
+    ui.rect(r, theme::PANEL);
+    ui.outline(r, theme::BORDER);
+    let name = ed.relative(&ed.scene_path);
+    ui.label(Rect::new(r.x + 20.0, r.y + 20.0, r.w - 40.0, ROW), theme::TEXT, &format!("Save changes to {name}?"));
+    ui.label(Rect::new(r.x + 20.0, r.y + 44.0, r.w - 40.0, ROW), theme::TEXT_DIM, "If you don't, they're lost.");
+    let y = r.y + r.h - 20.0 - 30.0;
+    let w = (r.w - 40.0 - 16.0) / 3.0;
+    if ui.button_colored(id("confirm-save"), Rect::new(r.x + 20.0, y, w, 30.0), "Save", Some(theme::ACCENT)) {
+        ed.save(ui.e);
+        ed.close_project();
+    }
+    if ui.button(id("confirm-discard"), Rect::new(r.x + 28.0 + w, y, w, 30.0), "Don't Save") {
+        ed.saved = ed.scene.clone();
+        ed.close_project();
+    }
+    if ui.button(id("confirm-cancel"), Rect::new(r.x + 36.0 + 2.0 * w, y, w, 30.0), "Cancel") || ui.e.key_pressed(wrath_game_engine::Key::ESCAPE) {
+        ed.confirm_close = false;
     }
 }
