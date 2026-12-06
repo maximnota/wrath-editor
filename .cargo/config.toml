@@ -8,3 +8,19 @@ CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 # against ../wrath-game-engine; delete this once they are.
 [patch."https://github.com/maximnota/wrath-game-engine"]
 wrath-game-engine = { path = "../wrath-game-engine" }
+
+# Web export (Emscripten): SDL2 and WebGL2 from Emscripten, ASYNCIFY so the engine's frame loop can
+# hand control back to the browser each frame, and a file system for the packed project.
+[target.wasm32-unknown-emscripten]
+rustflags = [
+    "-C", "link-arg=-sUSE_SDL=2",
+    "-C", "link-arg=-sMIN_WEBGL_VERSION=2",
+    "-C", "link-arg=-sMAX_WEBGL_VERSION=2",
+    "-C", "link-arg=-sFULL_ES3=1",
+    "-C", "link-arg=-sGL_ENABLE_GET_PROC_ADDRESS=1",
+    "-C", "link-arg=-sASYNCIFY=1",
+    "-C", "link-arg=-sALLOW_MEMORY_GROWTH=1",
+    "-C", "link-arg=-sSTACK_SIZE=8MB",
+    "-C", "link-arg=-sFORCE_FILESYSTEM=1",
+    "-C", "link-arg=-sEXIT_RUNTIME=0",
+]

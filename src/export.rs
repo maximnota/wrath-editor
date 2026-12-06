@@ -25,10 +25,11 @@ pub enum Platform {
     MacIntel,
     Windows,
     Linux,
+    Web,
 }
 
 impl Platform {
-    pub const ALL: [Platform; 4] = [Platform::MacArm, Platform::MacIntel, Platform::Windows, Platform::Linux];
+    pub const ALL: [Platform; 5] = [Platform::MacArm, Platform::MacIntel, Platform::Windows, Platform::Linux, Platform::Web];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -36,6 +37,7 @@ impl Platform {
             Platform::MacIntel => "macOS (Intel)",
             Platform::Windows => "Windows",
             Platform::Linux => "Linux",
+            Platform::Web => "Web (WebGL)",
         }
     }
 
@@ -46,6 +48,7 @@ impl Platform {
             Platform::MacIntel => "mac-intel",
             Platform::Windows => "windows",
             Platform::Linux => "linux",
+            Platform::Web => "web",
         }
     }
 
@@ -59,6 +62,7 @@ impl Platform {
             Platform::MacIntel => "x86_64-apple-darwin",
             Platform::Windows => "x86_64-pc-windows-gnu",
             Platform::Linux => "x86_64-unknown-linux-gnu",
+            Platform::Web => "wasm32-unknown-emscripten",
         }
     }
 
@@ -84,7 +88,7 @@ impl Platform {
     fn library_name(self) -> &'static str {
         match self {
             Platform::Windows => "wrath_scripts.dll",
-            Platform::Linux => "libwrath_scripts.so",
+            Platform::Linux | Platform::Web => "libwrath_scripts.so",
             _ => "libwrath_scripts.dylib",
         }
     }
@@ -107,6 +111,8 @@ impl Platform {
             Platform::Windows => Ok("Compiled here with Rust and MinGW".into()),
             Platform::Linux if find_tool("docker").is_none() => Err("Needs Docker Desktop".into()),
             Platform::Linux => Ok("Compiled in Docker (Docker must be running)".into()),
+            Platform::Web if emscripten_dir().is_none() => Err("Needs Emscripten (brew install emscripten)".into()),
+            Platform::Web => Ok("Compiled here with Emscripten; Luau scripts only".into()),
         }
     }
 }
@@ -219,7 +225,7 @@ pub fn window(ed: &mut Editor, ui: &mut Ui, window: Rect) {
 
     ui.rect(Rect::new(window.x, window.y + crate::editor::TOOLBAR, window.w, window.h - crate::editor::TOOLBAR), glam::Vec4::new(0.0, 0.0, 0.0, 0.45));
     let w = 560.0f32.min(window.w - 40.0);
-    let h = 560.0f32.min(window.h - crate::editor::TOOLBAR - 40.0);
+    let h = 620.0f32.min(window.h - crate::editor::TOOLBAR - 40.0);
     let r = Rect::new(window.x + (window.w - w) / 2.0, window.y + crate::editor::TOOLBAR + 20.0, w, h);
     let body = crate::panels::panel(ui, r, "Export Game");
     ui.outline(r, theme::BORDER);
@@ -249,7 +255,7 @@ pub fn window(ed: &mut Editor, ui: &mut Ui, window: Rect) {
         };
         ui.label(Rect::new(b.x + 4.0, b.y + 30.0, b.w - 8.0, 20.0), color, text);
     }
-    y += 2.0 * 58.0 + 8.0;
+    y += Platform::ALL.len().div_ceil(2) as f32 * 58.0 + 8.0;
 
     ui.label(Rect::new(cx, y, cw, ROW), theme::TEXT_DIM, "Put it in");
     y += ROW + 2.0;
@@ -260,7 +266,13 @@ pub fn window(ed: &mut Editor, ui: &mut Ui, window: Rect) {
     }
     y += ROW + 10.0;
     let name = game_name(&ed.settings.name, &ed.project);
-    let made = if x.platform.is_mac() { format!("{name}.app") } else { format!("{name}{}", std::path::MAIN_SEPARATOR) };
+    let made = if x.platform.is_mac() {
+        format!("{name}.app")
+    } else if x.platform == Platform::Web {
+        format!("{name}{}index.html (put the folder on any web host)", std::path::MAIN_SEPARATOR)
+    } else {
+        format!("{name}{}", std::path::MAIN_SEPARATOR)
+    };
     ui.label(Rect::new(cx, y, cw, ROW), theme::TEXT_DIM, &format!("Makes {made} in that folder."));
     y += ROW + 10.0;
 
@@ -289,6 +301,18 @@ pub fn window(ed: &mut Editor, ui: &mut Ui, window: Rect) {
     if let Some(Ok(path)) = &x.result {
         if ui.button(id("export-reveal"), bottom, "Show in Finder") {
             crate::browser::reveal(path);
+        }
+        //a web game has to come from a web server (browsers won't load .wasm from a file)
+        if path.join("index.html").is_file() {
+            let play = Rect::new(bottom.x + bottom.w + 8.0, bottom.y, 170.0, bottom.h);
+            if ui.button(id("export-play-web"), play, "Play in Browser") {
+                match serve(path) {
+                    Ok(url) => {
+                        let _ = crate::editor::open_with_system(Path::new(&url));
+                    }
+                    Err(e) => x.lines.push(format!("Couldn't start the web server: {e}")),
+                }
+            }
         }
     }
 
@@ -319,6 +343,9 @@ fn run(job: &Job, send: &Sender<Message>) -> Result<PathBuf, String> {
         let _ = send.send(Message::Line(s));
     };
     let host = Platform::host() == Some(job.platform);
+    if job.platform == Platform::Web && job.uses_python {
+        return Err("This game uses Python scripts, which can't run in a browser. Use Luau for web games.".into());
+    }
     if !host && job.uses_python {
         return Err(format!(
             "This game uses Python scripts, which can only be exported for this computer ({}).\nUse Luau or Rust scripts to export for other systems.",
@@ -326,6 +353,15 @@ fn run(job: &Job, send: &Sender<Message>) -> Result<PathBuf, String> {
         ));
     }
     job.platform.check()?;
+    if job.platform == Platform::Web {
+        if !job.rust_scripts.is_empty() {
+            return Err("This game uses Rust scripts, which can't run in a browser yet. Use Luau for web games.".into());
+        }
+        std::fs::create_dir_all(&job.folder).map_err(|e| format!("Couldn't make {}: {e}", job.folder.display()))?;
+        let (js, wasm) = build_web_player(&say)?;
+        say("Putting the game together...".into());
+        return package_web(job, &js, &wasm);
+    }
     std::fs::create_dir_all(&job.folder).map_err(|e| format!("Couldn't make {}: {e}", job.folder.display()))?;
 
     //the player
@@ -367,6 +403,7 @@ fn search_path() -> Vec<PathBuf> {
     for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/Applications/Docker.app/Contents/Resources/bin"] {
         dirs.push(PathBuf::from(extra));
     }
+    dirs.push(home().join("emsdk").join("upstream").join("emscripten"));
     dirs.push(home().join(".cargo").join("bin"));
     dirs
 }
@@ -531,6 +568,162 @@ fn build_in_docker(source: &Path, say: &dyn Fn(String)) -> Result<PathBuf, Strin
         &format!("set -e; cd '/src/{name}'; CARGO_TARGET_DIR=/out/target cargo build --release --no-default-features; cp /out/target/release/wrath-editor /out/wrath-player"),
     )?;
     Ok(out.join("wrath-player"))
+}
+
+// ---- the web ----
+
+/// Emscripten's own folder (emcc and tools/file_packager.py are in it), from Homebrew or emsdk.
+fn emscripten_dir() -> Option<PathBuf> {
+    let emcc = find_tool("emcc")?;
+    //Homebrew's emcc is a small script in bin/ that runs the real one from libexec/
+    let real = std::fs::canonicalize(&emcc).unwrap_or(emcc);
+    let dir = real.parent()?.to_path_buf();
+    if dir.join("tools").join("file_packager.py").is_file() {
+        return Some(dir);
+    }
+    let libexec = dir.parent()?.join("libexec");
+    libexec.join("tools").join("file_packager.py").is_file().then_some(libexec)
+}
+
+/// Compiles the player for the browser; gives back its .js and .wasm.
+fn build_web_player(say: &dyn Fn(String)) -> Result<(PathBuf, PathBuf), String> {
+    let source = source_dir().ok_or("Exporting for the web needs the editor's source code on this computer")?;
+    emscripten_dir().ok_or("Exporting for the web needs Emscripten: brew install emscripten")?;
+    say("Compiling the web player (the first time takes a few minutes)...".into());
+    //fermium asks sdl2-config how to link SDL2; Emscripten's port is just -lSDL2
+    let fake = players_dir().join("web-bin");
+    std::fs::create_dir_all(&fake).map_err(|e| e.to_string())?;
+    std::fs::write(fake.join("sdl2-config"), "#!/bin/sh\necho -lSDL2\n").map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(fake.join("sdl2-config"), std::fs::Permissions::from_mode(0o755));
+    }
+    let target_dir = players_dir().join("target");
+    let mut command = cross_cargo(Platform::Web, &source, say)?;
+    command.args(["build", "--release", "--no-default-features", "--target", Platform::Web.target(), "--target-dir"]).arg(&target_dir);
+    let path = std::env::join_paths(std::iter::once(fake).chain(search_path())).unwrap_or_default();
+    let output = command.env("PATH", path).output().map_err(|e| format!("Couldn't run cargo: {e}"))?;
+    if !output.status.success() {
+        let text = String::from_utf8_lossy(&output.stderr);
+        let errors: Vec<&str> = text.lines().filter(|l| l.contains("error")).take(12).collect();
+        return Err(if errors.is_empty() { text.lines().rev().take(12).collect::<Vec<_>>().join("\n") } else { errors.join("\n") });
+    }
+    let out = target_dir.join(Platform::Web.target()).join("release");
+    Ok((out.join("wrath-editor.js"), out.join("wrath-editor.wasm")))
+}
+
+const WEB_PAGE: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name}</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+  #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            color: #ccc; font: 16px system-ui, sans-serif; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+<div id="status">Loading {name}...</div>
+<script>
+  var status = document.getElementById("status");
+  var canvas = document.getElementById("canvas");
+  canvas.addEventListener("click", function () { canvas.focus(); });
+  var Module = {
+    canvas: canvas,
+    print: function (text) { console.log(text); },
+    printErr: function (text) { console.error(text); },
+    setStatus: function (text) { status.textContent = text; status.style.display = text ? "flex" : "none"; },
+    monitorRunDependencies: function (left) { if (left === 0) Module.setStatus(""); },
+  };
+  window.onerror = function () { Module.setStatus("Something went wrong; see the browser's console."); };
+</script>
+<script src="game.data.js"></script>
+<script src="game.js"></script>
+</body>
+</html>
+"#;
+
+/// A web game: the page, the player, and the project packed into game.data.
+fn package_web(job: &Job, js: &Path, wasm: &Path) -> Result<PathBuf, String> {
+    let out = job.folder.join(&job.name);
+    if out.exists() {
+        std::fs::remove_dir_all(&out).map_err(|e| format!("Couldn't replace {}: {e}", out.display()))?;
+    }
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    //the loader looks for the .wasm by the name the .js was built with
+    let script = std::fs::read_to_string(js).map_err(|e| e.to_string())?.replace("wrath-editor.wasm", "game.wasm");
+    std::fs::write(out.join("game.js"), script).map_err(|e| e.to_string())?;
+    std::fs::copy(wasm, out.join("game.wasm")).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("index.html"), WEB_PAGE.replace("{name}", &job.name)).map_err(|e| e.to_string())?;
+
+    //what goes in the game's file system: the project, without editor files
+    let stage = players_dir().join("web-stage");
+    let _ = std::fs::remove_dir_all(&stage);
+    let mut skip = vec!["build".to_string(), ".wrath".into(), ".vscode".into(), "target".into()];
+    if let Ok(inside) = job.folder.strip_prefix(&job.project) {
+        if let Some(first) = inside.components().next() {
+            skip.push(first.as_os_str().to_string_lossy().into_owned());
+        }
+    }
+    let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
+    crate::editor::copy_dir(&job.project, &stage, &skip)?;
+    std::fs::write(stage.join("game.json"), format!("{{\"scene\": {:?}}}", job.start_scene)).map_err(|e| e.to_string())?;
+    let emscripten = emscripten_dir().ok_or("Emscripten isn't installed")?;
+    let python = find_tool("python3").ok_or("Packing the web game needs python3")?;
+    run_command(
+        Command::new(python)
+            .arg(emscripten.join("tools").join("file_packager.py"))
+            .arg(out.join("game.data"))
+            .arg("--preload")
+            .arg(format!("{}@/project", stage.display()))
+            .arg(format!("--js-output={}", out.join("game.data.js").display())),
+    )?;
+    let _ = std::fs::remove_dir_all(&stage);
+    Ok(out)
+}
+
+/// Serves `folder` on this computer so a browser can play the web game; gives back its address.
+/// The server stays up while the editor runs.
+fn serve(folder: &Path) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let root = folder.to_path_buf();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut request = String::new();
+                if BufReader::new(&stream).read_line(&mut request).is_err() {
+                    return;
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+                let path = if path == "/" { "/index.html".to_string() } else { path };
+                //only files inside the folder
+                let file = root.join(path.trim_start_matches('/'));
+                let inside = std::fs::canonicalize(&file).map(|f| f.starts_with(std::fs::canonicalize(&root).unwrap_or_default())).unwrap_or(false);
+                let (status, body) = match std::fs::read(&file) {
+                    Ok(body) if inside => ("200 OK", body),
+                    _ => ("404 Not Found", b"Not found".to_vec()),
+                };
+                let kind = match file.extension().and_then(|e| e.to_str()) {
+                    Some("html") => "text/html; charset=utf-8",
+                    Some("js") => "text/javascript",
+                    Some("wasm") => "application/wasm",
+                    _ => "application/octet-stream",
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+            });
+        }
+    });
+    Ok(format!("http://127.0.0.1:{port}/"))
 }
 
 /// Compiles the project's Rust scripts for the export's system; gives back the library.

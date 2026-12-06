@@ -30,6 +30,10 @@ use wrath_game_engine::Engine;
 
 /// A built game keeps its project next to the program: in Resources/ for a Mac .app.
 fn built_game() -> Option<PathBuf> {
+    //in a browser the exported project is packed into the page's file system at /project
+    if cfg!(target_os = "emscripten") {
+        return Some(PathBuf::from("/project")).filter(|p| p.join("game.json").exists());
+    }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     [dir.join("../Resources/project"), dir.join("project")]

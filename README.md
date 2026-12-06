@@ -61,10 +61,13 @@ A game is the editor's player next to a copy of the project: a `.app` on macOS, 
 | macOS (Intel / Apple Silicon) | Rust from [rustup](https://rustup.rs). The editor adds the stable toolchain and target if they're missing. |
 | Windows | rustup, plus MinGW (`brew install mingw-w64`). MinGW's three runtime DLLs are shipped next to the `.exe`. |
 | Linux | Docker Desktop, running. The first export builds a `wrath-linux-builder` image with SDL's X11/Wayland/ALSA headers. |
+| Web (WebGL) | rustup, plus Emscripten (`brew install emscripten`). Makes a folder with `index.html`, `game.js`, `game.wasm` and `game.data` (the project) that any static web host can serve. **Play in Browser** serves it from this computer. |
 
 The players for other systems are compiled from the editor's source, so they need that source on this computer. They're cached in `~/.wrath/players`, so only the first export for each system is slow (a few minutes). Rust scripts are compiled for the chosen system as well.
 
 Python isn't built into those players, so a game with Python scripts can only be exported for the computer the editor runs on.
+
+Web games run the engine on WebGL2 and support Luau scripts only, because a browser can't load Python or a compiled Rust library. They have no sound yet: the engine's audio library has no Emscripten backend, so sounds play silently.
 
 ## Developing
 
