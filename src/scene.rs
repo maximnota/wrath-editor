@@ -176,7 +176,9 @@ impl Default for Entity {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
+    #[serde(rename = "3D", alias = "ThreeD")]
     ThreeD,
+    #[serde(rename = "2D", alias = "TwoD")]
     TwoD,
 }
 

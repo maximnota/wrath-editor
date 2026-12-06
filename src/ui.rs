@@ -54,6 +54,8 @@ pub struct Popup {
     pub options: Vec<String>,
     /// Width of the list; at least the anchor's.
     pub width: f32,
+    /// Opened this frame, by the click that would otherwise count as clicking away from it.
+    pub fresh: bool,
 }
 
 #[derive(Default)]
@@ -629,7 +631,7 @@ impl<'a> Ui<'a> {
     /// Opens a list of choices under `anchor`; the pick comes back from `menu_result(id)`.
     pub fn open_menu(&mut self, id: Id, anchor: Rect, options: Vec<String>, width: f32) {
         let widest = options.iter().map(|o| self.text_width(o)).fold(0.0, f32::max) + 24.0;
-        self.s.popup = Some(Popup { id, anchor, options, width: width.max(widest) });
+        self.s.popup = Some(Popup { id, anchor, options, width: width.max(widest), fresh: true });
     }
 
     pub fn menu_result(&mut self, id: Id) -> Option<usize> {
@@ -673,7 +675,7 @@ impl<'a> Ui<'a> {
     /// Draws the open menu and tooltip on top of everything. Call last each frame.
     pub fn finish(&mut self) {
         self.s.popup_rect = None;
-        if let Some(popup) = self.s.popup.take() {
+        if let Some(mut popup) = self.s.popup.take() {
             let size = self.e.window_size();
             let h = popup.options.len() as f32 * ROW + 4.0;
             let mut y = popup.anchor.y + popup.anchor.h;
@@ -698,7 +700,8 @@ impl<'a> Ui<'a> {
                     keep = false;
                 }
             }
-            let clicked_outside = (self.e.mouse_pressed(MouseButton::Left) || self.e.mouse_pressed(MouseButton::Right))
+            let clicked_outside = !std::mem::take(&mut popup.fresh)
+                && (self.e.mouse_pressed(MouseButton::Left) || self.e.mouse_pressed(MouseButton::Right))
                 && !r.contains(self.mouse)
                 && !popup.anchor.contains(self.mouse);
             if clicked_outside || self.e.key_pressed(Key::ESCAPE) {

@@ -131,6 +131,8 @@ pub struct Editor {
     fps: (f32, u32, f32),
     pub player: bool,
     clicked_on_viewport: bool,
+    /// The editor hid the mouse for a right/middle-drag in the scene view.
+    mouse_look: bool,
     /// The 3D/2D view was clicked last, so the keyboard moves the camera.
     pub viewport_focused: bool,
     pub settings: ProjectSettings,
@@ -188,6 +190,7 @@ impl Editor {
             fps: (0.0, 0, 0.0),
             player,
             clicked_on_viewport: false,
+            mouse_look: false,
             viewport_focused: false,
             settings: ProjectSettings::default(),
             hub: None,
@@ -364,9 +367,19 @@ impl Editor {
                 self.clicked_on_viewport = false;
             }
             let drive = self.clicked_on_viewport || hovering || keys;
-            if drive && self.ui.popup.is_none() && !modal {
+            let driving = drive && self.ui.popup.is_none() && !modal;
+            if driving {
                 self.cam().control(engine, mode, hovering, keys, dt);
             }
+            //looking or panning with the mouse hides it and keeps it where it was
+            let looking = driving && self.clicked_on_viewport && (engine.mouse_held(MouseButton::Right) || engine.mouse_held(MouseButton::Middle));
+            if looking != self.mouse_look {
+                engine.set_mouse_locked(looking);
+                self.mouse_look = looking;
+            }
+        } else if self.mouse_look {
+            engine.set_mouse_locked(false);
+            self.mouse_look = false;
         }
 
         //make the engine show the right scene, from the right camera
