@@ -1,0 +1,6 @@
+These material textures are from ambientCG (https://ambientcg.com), released under
+CC0 1.0 Universal (public domain): free to use, change and ship, no attribution needed.
+Each is the 1K-JPG pack's Color and NormalGL maps, scaled to 512x512 PNG.
+
+Asphalt033 Bricks105 Concrete034 Fabric086 Foil002 Grass004 Ground054 Lava004
+Marble012 Metal063 Planks040 Rock063 Snow014 WoodFloor064

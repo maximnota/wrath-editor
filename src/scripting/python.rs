@@ -232,6 +232,13 @@ fn mouse_position() -> (f32, f32) {
     (p.x, p.y)
 }
 
+/// The point of the game world under the mouse, on the z = 0 plane (where a 2D game is).
+#[pyfunction]
+fn mouse_world() -> V3 {
+    let p = super::mouse_world();
+    (p.x, p.y, p.z)
+}
+
 #[pyfunction]
 fn hex(code: &str) -> PyResult<V4> {
     let c = wrath_game_engine::color::hex(code).ok_or_else(|| err(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")))? * 255.0;
@@ -247,6 +254,46 @@ fn rgb(r: f32, g: f32, b: f32, a: f32) -> V4 {
 #[pyfunction]
 fn time() -> f32 {
     super::time()
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, volume = 1.0))]
+fn play_sound(path: &str, volume: f32) {
+    super::play_sound(path, volume);
+}
+
+/// Keeps a number, text or True/False between runs of the game (None forgets it).
+#[pyfunction]
+fn save(key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    let json = if value.is_none() {
+        serde_json::Value::Null
+    } else if let Ok(b) = value.cast::<pyo3::types::PyBool>() {
+        b.is_true().into()
+    } else if let Ok(i) = value.extract::<i64>() {
+        i.into()
+    } else if let Ok(f) = value.extract::<f64>() {
+        serde_json::Number::from_f64(f).map_or(serde_json::Value::Null, serde_json::Value::Number)
+    } else if let Ok(t) = value.extract::<String>() {
+        t.into()
+    } else {
+        return Err(err("wrath.save keeps numbers, text and True/False".into()));
+    };
+    super::save(key, json).map_err(err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (key, default = None))]
+fn load<'py>(py: Python<'py>, key: &str, default: Option<Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
+    let none = || py.None().into_bound(py);
+    Ok(match super::load(key) {
+        Some(serde_json::Value::Bool(b)) => pyo3::types::PyBool::new(py, b).to_owned().into_any(),
+        Some(serde_json::Value::Number(n)) => match n.as_i64() {
+            Some(i) => i.into_pyobject(py)?.into_any(),
+            None => n.as_f64().unwrap_or(0.0).into_pyobject(py)?.into_any(),
+        },
+        Some(serde_json::Value::String(t)) => t.into_pyobject(py)?.into_any(),
+        _ => default.unwrap_or_else(none),
+    })
 }
 
 fn make_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
@@ -265,7 +312,11 @@ fn make_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_function(wrap_pyfunction!(mouse_held, &m)?)?;
     m.add_function(wrap_pyfunction!(mouse_pressed, &m)?)?;
     m.add_function(wrap_pyfunction!(mouse_position, &m)?)?;
+    m.add_function(wrap_pyfunction!(mouse_world, &m)?)?;
     m.add_function(wrap_pyfunction!(time, &m)?)?;
+    m.add_function(wrap_pyfunction!(play_sound, &m)?)?;
+    m.add_function(wrap_pyfunction!(save, &m)?)?;
+    m.add_function(wrap_pyfunction!(load, &m)?)?;
     Ok(m)
 }
 

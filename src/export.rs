@@ -342,6 +342,8 @@ fn run(job: &Job, send: &Sender<Message>) -> Result<PathBuf, String> {
     let say = |s: String| {
         let _ = send.send(Message::Line(s));
     };
+    //before any building: the game mustn't land on top of the project
+    safe_output(&output_path(job), &job.project)?;
     let host = Platform::host() == Some(job.platform);
     if job.platform == Platform::Web && job.uses_python {
         return Err("This game uses Python scripts, which can't run in a browser. Use Luau for web games.".into());
@@ -664,12 +666,48 @@ const WEB_PAGE: &str = r#"<!DOCTYPE html>
 </html>
 "#;
 
+/// Where the exported game goes: a .app on a Mac, otherwise a folder named after the game.
+fn output_path(job: &Job) -> PathBuf {
+    if job.platform.is_mac() {
+        job.folder.join(format!("{}.app", job.name))
+    } else {
+        job.folder.join(&job.name)
+    }
+}
+
+/// An export replaces what's at `out`: that mustn't be the project, a folder holding it, or
+/// anything that isn't a game exported before (another project, say).
+fn safe_output(out: &Path, project: &Path) -> Result<(), String> {
+    let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (out_full, project_full) = (full(out), full(project));
+    if project_full.starts_with(&out_full) {
+        return Err(format!(
+            "The game would replace the project itself ({}). Export into another folder, or give the game another name.",
+            out.display()
+        ));
+    }
+    if out.join("project.json").is_file() || out.join("scenes").is_dir() {
+        return Err(format!(
+            "{} is a Wrath project, not an exported game, so it won't be replaced. Export into another folder, or give the game another name.",
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Clears the folder an earlier export left, after checking it is one (see `safe_output`).
+fn replace_output(out: &Path, project: &Path) -> Result<(), String> {
+    safe_output(out, project)?;
+    if out.exists() {
+        std::fs::remove_dir_all(out).map_err(|e| format!("Couldn't replace {}: {e}", out.display()))?;
+    }
+    Ok(())
+}
+
 /// A web game: the page, the player, and the project packed into game.data.
 fn package_web(job: &Job, js: &Path, wasm: &Path) -> Result<PathBuf, String> {
     let out = job.folder.join(&job.name);
-    if out.exists() {
-        std::fs::remove_dir_all(&out).map_err(|e| format!("Couldn't replace {}: {e}", out.display()))?;
-    }
+    replace_output(&out, &job.project)?;
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     //the loader looks for the .wasm by the name the .js was built with
     let script = std::fs::read_to_string(js).map_err(|e| format!("Couldn't read {}: {e}", js.display()))?
@@ -781,9 +819,7 @@ fn package(job: &Job, player: &Path, extras: &[PathBuf], scripts: Option<&Path>)
         let dir = job.folder.join(name);
         (dir.clone(), dir.clone(), dir.join("project"))
     };
-    if out.exists() {
-        std::fs::remove_dir_all(&out).map_err(|e| format!("Couldn't replace {}: {e}", out.display()))?;
-    }
+    replace_output(&out, &job.project)?;
     std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     let exe = if job.platform == Platform::Windows { format!("{name}.exe") } else { name.clone() };
     std::fs::copy(player, bin_dir.join(&exe)).map_err(|e| format!("Couldn't copy the player: {e}"))?;
@@ -861,5 +897,26 @@ pub fn run_blocking(job: Job) -> Result<PathBuf, String> {
             Message::Line(line) => println!("[export] {line}"),
             Message::Done(result) => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    #[test]
+    fn never_over_the_project() {
+        let dir = std::env::temp_dir().join("wrath-export-guard");
+        let project = dir.join("Game");
+        let other = dir.join("Other");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("project.json"), "{}").unwrap();
+        //exporting "Game" into the projects folder would be the project itself
+        assert!(super::safe_output(&dir.join("Game"), &project).is_err());
+        assert!(super::safe_output(&dir, &project).is_err());
+        //another project of the same name
+        assert!(super::safe_output(&other, &project).is_err());
+        //a fresh folder, or one inside the project, is fine
+        assert!(super::safe_output(&dir.join("Game Export"), &project).is_ok());
+        assert!(super::safe_output(&project.join("build").join("Game"), &project).is_ok());
     }
 }

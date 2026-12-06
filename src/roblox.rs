@@ -36,7 +36,43 @@ pub fn read_place(path: &Path) -> Result<WeakDom, String> {
 }
 
 /// Imports `place` into the project: writes `Roblox/<name>/<name>.wscene` and its scripts.
+/// How far an import has got, shared with the editor while it runs on another thread.
+#[derive(Default)]
+pub struct Progress {
+    /// 0..1, as f32 bits.
+    fraction: std::sync::atomic::AtomicU32,
+    stage: std::sync::Mutex<String>,
+}
+
+impl Progress {
+    pub fn set(&self, fraction: f32, stage: impl Into<String>) {
+        self.fraction.store(fraction.clamp(0.0, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut s) = self.stage.lock() {
+            *s = stage.into();
+        }
+    }
+
+    /// Says what's happening now without moving the bar.
+    pub fn say(&self, stage: impl Into<String>) {
+        if let Ok(mut s) = self.stage.lock() {
+            *s = stage.into();
+        }
+    }
+
+    pub fn get(&self) -> (f32, String) {
+        let fraction = f32::from_bits(self.fraction.load(std::sync::atomic::Ordering::Relaxed));
+        (fraction, self.stage.lock().map(|s| s.clone()).unwrap_or_default())
+    }
+}
+
+#[allow(dead_code)]
 pub fn import(place: &Path, project: &Path) -> Result<Imported, String> {
+    import_with(place, project, std::sync::Arc::new(Progress::default()))
+}
+
+/// `import`, telling `progress` how far it's got.
+pub fn import_with(place: &Path, project: &Path, progress: std::sync::Arc<Progress>) -> Result<Imported, String> {
+    progress.set(0.0, "Reading the place file");
     let dom = read_place(place)?;
     let stem = place.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Place".into());
     let name = file_safe(&stem);
@@ -52,9 +88,14 @@ pub fn import(place: &Path, project: &Path) -> Result<Imported, String> {
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
 
     let mut convert = Converter::new(&dom, project, folder.join("Scripts"));
+    convert.total = dom.descendants().count().max(1);
+    convert.assets.progress = Some(progress.clone());
+    convert.progress = progress.clone();
     let scene = convert.run()?;
+    progress.set(0.97, "Saving the scene");
     let scene_path = folder.join(format!("{}.wscene", folder.file_name().unwrap_or_default().to_string_lossy()));
     crate::editor::save_scene(&scene_path, &scene)?;
+    progress.set(1.0, "Done");
     Ok(Imported { scene: relative(project, &scene_path), notes: convert.notes() })
 }
 
@@ -115,6 +156,8 @@ struct Converter<'a> {
     scene: Scene,
     used_paths: HashSet<PathBuf>,
     not_yet: BTreeMap<String, usize>,
+    /// SpecialMeshes whose shape their part shows.
+    shown_meshes: std::collections::HashSet<rbx_dom_weak::types::Ref>,
     unknown_materials: BTreeMap<String, usize>,
     /// Materials whose textures are written into the project already.
     material_textures: HashSet<String>,
@@ -135,8 +178,13 @@ struct Converter<'a> {
     /// Images that scripts name ("rbxassetid://123" in their source): fetched too, since
     /// scripts make GUIs and decals at run time.
     script_images: BTreeSet<String>,
+    scripts_have_emoji: bool,
     /// The Sky's six skybox images (Ft, Bk, Lf, Rt, Up, Dn), baked after the download.
     sky_faces: Option<Vec<String>>,
+    progress: std::sync::Arc<Progress>,
+    /// Instances in the place, and how many are done (for the progress bar).
+    total: usize,
+    done: usize,
 }
 
 /// Where an instance goes, worked out from its parent.
@@ -160,6 +208,7 @@ impl<'a> Converter<'a> {
             scene: Scene::default(),
             used_paths: HashSet::new(),
             not_yet: BTreeMap::new(),
+            shown_meshes: Default::default(),
             unknown_materials: BTreeMap::new(),
             material_textures: HashSet::new(),
             errors: Vec::new(),
@@ -174,7 +223,11 @@ impl<'a> Converter<'a> {
             camera: false,
             spawn: None,
             script_images: BTreeSet::new(),
+            scripts_have_emoji: false,
             sky_faces: None,
+            progress: Default::default(),
+            total: 1,
+            done: 0,
         }
     }
 
@@ -204,6 +257,7 @@ impl<'a> Converter<'a> {
         if !self.camera {
             self.default_camera();
         }
+        self.progress.set(0.75, "Linking objects together");
         self.resolve_refs();
         self.gui_assets();
         self.sky();
@@ -216,7 +270,7 @@ impl<'a> Converter<'a> {
             notes.push(format!("{} scripts saved in {}; they run when you press Play", self.scripts, relative(self.project, &self.scripts_dir)));
         }
         if self.placeholders > 0 {
-            notes.push(format!("{} MeshParts and unions are boxes for now (their shapes are stored on Roblox's servers)", self.placeholders));
+            notes.push(format!("{} MeshParts and unions are boxes (unions' shapes can't be downloaded; MeshParts need the API key)", self.placeholders));
         }
         if self.terrain {
             notes.push("Terrain isn't imported yet".into());
@@ -229,6 +283,12 @@ impl<'a> Converter<'a> {
         }
         if self.assets.downloaded > 0 {
             notes.push(format!("Downloaded {} images from Roblox into Roblox/Assets", self.assets.downloaded));
+        }
+        if self.assets.meshes > 0 {
+            notes.push(format!("Downloaded {} meshes from Roblox into Roblox/Meshes", self.assets.meshes));
+        }
+        if self.assets.sounds > 0 {
+            notes.push(format!("Downloaded {} sounds from Roblox into Roblox/Sounds", self.assets.sounds));
         }
         if self.assets.need_key > 0 {
             notes.push(format!(
@@ -283,6 +343,12 @@ impl<'a> Converter<'a> {
     /// Adds one instance and everything under it.
     fn instance(&mut self, instance: &Instance, place: Place, path: &Path) -> Result<(), String> {
         let class = instance.class.as_str();
+        self.done += 1;
+        if self.done % 64 == 0 {
+            //converting is most of the work: 5% to 75% of the bar
+            let f = self.done as f32 / self.total as f32;
+            self.progress.set(0.05 + 0.7 * f, format!("Converting objects ({} of {})", self.done, self.total));
+        }
         let mut e = self.entity(instance, place.parent);
         //its CFrame without size (what its children's CFrames are measured from), if it has one
         let mut frame = None;
@@ -321,7 +387,15 @@ impl<'a> Converter<'a> {
             self.script(instance, &mut e, path)?;
         } else if class == "Terrain" {
             self.terrain |= terrain_has_voxels(instance);
-        } else if NOT_YET.contains(&class) {
+        } else if class == "ParticleEmitter" {
+            //drawn while the game runs, with its picture from the project
+            let texture = content(instance, "Texture").or_else(|| content(instance, "TextureContent"));
+            e.texture = texture.and_then(|t| self.assets.image(&t));
+        } else if class == "Sound"
+            && ["SoundId", "AudioContent", "SoundContent"].iter().find_map(|p| content(instance, p)).and_then(|c| self.assets.sound(&c)).is_some()
+        {
+            //played when scripts (or Playing) say, from the project's copy
+        } else if NOT_YET.contains(&class) && !self.shown_meshes.contains(&instance.referent()) {
             *self.not_yet.entry(class.to_string()).or_default() += 1;
             if let Some(data) = e.roblox.as_mut() {
                 data.asset = ["Texture", "TextureID", "MeshId", "SoundId", "ColorMap"].iter().find_map(|p| content(instance, p));
@@ -368,7 +442,7 @@ impl<'a> Converter<'a> {
                 }
                 continue;
             }
-            if part || SKIPPED_PROPERTIES.contains(&name) || kept_in_entity(class, name) {
+            if part && !PART_PROPERTIES.contains(&name) || SKIPPED_PROPERTIES.contains(&name) || kept_in_entity(class, name) {
                 continue;
             }
             if let Some(json) = variant_json(class, name, value) {
@@ -386,6 +460,7 @@ impl<'a> Converter<'a> {
     /// The Sky's images, downloaded and baked into one picture of the sky all round.
     fn sky(&mut self) {
         let Some(faces) = self.sky_faces.take() else { return };
+        self.progress.set(0.94, "Making the sky");
         let paths: Vec<Option<String>> = faces.iter().map(|f| self.assets.image(f)).collect();
         let Some(paths) = paths.into_iter().collect::<Option<Vec<String>>>() else {
             *self.not_yet.entry("Sky".into()).or_default() += 1;
@@ -427,20 +502,30 @@ impl<'a> Converter<'a> {
                 }
             }
         }
-        for uri in &images {
+        let script_images = std::mem::take(&mut self.script_images);
+        let count = (images.len() + script_images.len()).max(1);
+        for (i, uri) in images.iter().enumerate() {
+            self.progress.set(0.75 + 0.18 * i as f32 / count as f32, format!("Getting GUI images ({} of {count})", i + 1));
             self.assets.image(uri);
         }
-        for uri in std::mem::take(&mut self.script_images) {
-            if !images.contains(&uri) {
-                self.assets.image_if_any(&uri);
-            }
+        for (i, uri) in script_images.iter().filter(|u| !images.contains(*u)).enumerate() {
+            let n = images.len() + i;
+            self.progress.set(0.75 + 0.18 * n as f32 / count as f32, format!("Getting what scripts use ({} of {count})", n + 1));
+            self.assets.image_if_any(uri);
         }
+        self.progress.set(0.93, "Copying fonts");
         //the usual ones too, for text scripts make
         for family in ["SourceSansPro", "FredokaOne", "GothamSSm", "Arimo"] {
             fonts.insert((format!("rbxasset://fonts/families/{family}.json"), 400));
         }
         for (family, weight) in fonts {
             crate::roblox_fonts::copy_into(self.project, &family, weight);
+        }
+        //emoji in GUI text, or in text scripts write
+        let has_emoji = |t: &str| t.chars().any(crate::emoji::is_emoji);
+        let in_gui = self.scene.entities.iter().any(|e| e.roblox.as_ref().is_some_and(|r| r.props.get("Text").and_then(|t| t.as_str()).is_some_and(has_emoji)));
+        if in_gui || self.scripts_have_emoji {
+            crate::roblox_fonts::copy_emoji_font(self.project);
         }
     }
 
@@ -543,6 +628,54 @@ impl<'a> Converter<'a> {
             _ => ("cube", size),
         };
         e.shape = Shape::Primitive(shape.into());
+        let mut scale = scale;
+        let mut real_shape = false;
+        let mut mesh_texture = None;
+        if class == "MeshPart" {
+            let mesh = content(instance, "MeshId").or_else(|| content(instance, "MeshContent"));
+            if let Some((obj, _)) = mesh.and_then(|m| self.assets.mesh(&m)) {
+                //the mesh is stretched to fill the part, as Roblox does
+                e.shape = Shape::Model(obj);
+                scale = size;
+                real_shape = true;
+                let texture = content(instance, "TextureID").or_else(|| content(instance, "TextureContent"));
+                mesh_texture = texture.and_then(|t| self.assets.image(&t));
+            }
+        } else if let Some(special) = self.special_mesh(instance) {
+            let mesh_scale = vector3(special, "Scale").unwrap_or(Vec3::ONE);
+            //Enum.MeshType: FileMesh 5, Sphere 3, Cylinder 4, Brick 6
+            match enum_value(special, "MeshType").unwrap_or(5) {
+                5 => {
+                    let file = content(special, "MeshId").or_else(|| content(special, "MeshContent"));
+                    if let Some((obj, real)) = file.and_then(|m| self.assets.mesh(&m)) {
+                        //a SpecialMesh keeps the mesh's own size, times its Scale
+                        e.shape = Shape::Model(obj);
+                        scale = real * mesh_scale;
+                        real_shape = true;
+                    }
+                }
+                3 => {
+                    e.shape = Shape::Primitive("sphere".into());
+                    scale = size * mesh_scale;
+                    real_shape = true;
+                }
+                4 => {
+                    e.shape = Shape::Primitive("cylinder".into());
+                    scale = size * mesh_scale;
+                    real_shape = true;
+                }
+                6 => {
+                    scale = size * mesh_scale;
+                    real_shape = true;
+                }
+                _ => {}
+            }
+            if real_shape {
+                self.shown_meshes.insert(special.referent());
+                let texture = content(special, "TextureId").or_else(|| content(special, "TextureContent"));
+                mesh_texture = texture.and_then(|t| self.assets.image(&t));
+            }
+        }
 
         let material = match enum_value(instance, "Material") {
             None => "Plastic".to_string(),
@@ -569,8 +702,16 @@ impl<'a> Converter<'a> {
         let alpha = if transparency >= 0.95 { 0.0 } else { 1.0 - transparency };
         e.color = Vec4::new(rgb.x, rgb.y, rgb.z, alpha);
         e.cast_shadows = transparency < 0.5 && boolean(instance, "CastShadow").unwrap_or(true);
+        if let Some(texture) = mesh_texture {
+            //a mesh's own picture shows over the part's colour, untouched by its material
+            let texture = crate::roblox_assets::over_color(self.project, &texture, rgb).unwrap_or(texture);
+            e.texture = Some(texture);
+            e.material.normal_map = None;
+            e.material.tile = Default::default();
+            e.color = Vec4::new(1.0, 1.0, 1.0, alpha);
+        }
 
-        let placeholder = PLACEHOLDER_CLASSES.contains(&class);
+        let placeholder = PLACEHOLDER_CLASSES.contains(&class) && !real_shape;
         if placeholder {
             self.placeholders += 1;
         }
@@ -585,6 +726,12 @@ impl<'a> Converter<'a> {
             data.asset = content(instance, "MeshId").or_else(|| content(instance, "MeshContent")).or_else(|| content(instance, "AssetId"));
         }
         scale
+    }
+
+    /// A part's SpecialMesh child, which changes the shape it shows.
+    fn special_mesh(&self, instance: &Instance) -> Option<&'a Instance> {
+        let dom = self.dom;
+        instance.children().iter().filter_map(|&c| dom.get_by_ref(c)).find(|c| c.class == "SpecialMesh")
     }
 
     fn light(&mut self, instance: &Instance) -> Option<Light> {
@@ -629,6 +776,7 @@ impl<'a> Converter<'a> {
         }
         std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make {}: {e}", dir.display()))?;
         self.script_images.extend(asset_uris(&source));
+        self.scripts_have_emoji |= source.chars().any(crate::emoji::is_emoji);
         std::fs::write(&file, source).map_err(|e| format!("Couldn't write {}: {e}", file.display()))?;
         self.used_paths.insert(file.clone());
         self.scripts += 1;
@@ -728,7 +876,18 @@ impl<'a> Converter<'a> {
                         *self.not_yet.entry("Sky".into()).or_default() += 1;
                     }
                 }
-                "SunRaysEffect" | "BlurEffect" | "DepthOfFieldEffect" | "Clouds" => {
+                "SunRaysEffect" => {
+                    s.sun_rays = (float(child, "Intensity").unwrap_or(0.25) * 1.5).clamp(0.0, 2.0);
+                    s.sun_rays_spread = float(child, "Spread").unwrap_or(1.0).clamp(0.0, 1.0);
+                }
+                "DepthOfFieldEffect" => {
+                    s.depth_of_field = true;
+                    s.focus_distance = float(child, "FocusDistance").unwrap_or(0.05).max(0.0);
+                    s.in_focus_radius = float(child, "InFocusRadius").unwrap_or(10.0).max(0.0);
+                    s.far_blur = float(child, "FarIntensity").unwrap_or(0.75).clamp(0.0, 1.0);
+                    s.near_blur = float(child, "NearIntensity").unwrap_or(0.75).clamp(0.0, 1.0);
+                }
+                "BlurEffect" | "Clouds" => {
                     *self.not_yet.entry(child.class.to_string()).or_default() += 1;
                 }
                 _ => {}
@@ -817,7 +976,7 @@ fn color(instance: &Instance, name: &str) -> Option<Vec3> {
 }
 
 /// Roblox's newer Content properties and the classic names scripts still use for them.
-const CLASSIC_NAMES: [(&str, &str); 9] = [
+const CLASSIC_NAMES: [(&str, &str); 10] = [
     ("AnimationContent", "AnimationId"),
     ("MeshContent", "MeshId"),
     ("TextureContent", "Texture"),
@@ -827,7 +986,11 @@ const CLASSIC_NAMES: [(&str, &str); 9] = [
     ("ColorMapContent", "ColorMap"),
     ("NormalMapContent", "NormalMap"),
     ("SoundContent", "SoundId"),
+    ("AudioContent", "SoundId"),
 ];
+
+/// The few part properties (besides those Wrath has fields for) kept for the inspector and scripts.
+const PART_PROPERTIES: [&str; 6] = ["Reflectance", "CanQuery", "Massless", "Locked", "CollisionGroup", "RootPriority"];
 
 /// Properties scripts can't read, or that every entity already has.
 const SKIPPED_PROPERTIES: [&str; 12] = [
@@ -930,6 +1093,24 @@ fn asset_uris(source: &str) -> Vec<String> {
                 out.push(format!("{prefix}{}", &tail[..len]));
             }
             rest = &tail[len..];
+        }
+    }
+    //bare numbers kept to build ids from later ("rbxassetid://" .. Config.Music.id): `id = 123...`
+    let bytes = source.as_bytes();
+    let mut at = 0;
+    while let Some(found) = source[at..].find(|c: char| c == '=' || c == ':') {
+        let sign = at + found;
+        at = sign + 1;
+        let before = source[..sign].trim_end();
+        let name: String = before.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+        if !name.to_ascii_lowercase().ends_with("id") {
+            continue;
+        }
+        let after = source[at..].trim_start();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let next = after[digits.len()..].chars().next();
+        if digits.len() >= 6 && !matches!(next, Some('.' | 'x' | 'e')) && bytes.get(sign + 1) != Some(&b'=') {
+            out.push(format!("rbxassetid://{digits}"));
         }
     }
     out

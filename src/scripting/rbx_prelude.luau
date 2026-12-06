@@ -682,6 +682,7 @@ local attributes = {}
 local methods = {}
 local game_service
 local special = {}    -- class -> getters/setters for properties of that class
+local sound_moved     -- (id): an instance moved: sounds in it start or stop (set with the sounds)
 local players_id, player_id, character_id, humanoid_id, root_part_id
 -- the player joins on the first frame, after the scripts first run (as on a Roblox server)
 local player_joined_yet = false
@@ -754,7 +755,7 @@ local VALUE_DEFAULTS = {
 local PROP_DEFAULTS = {
 	BasePart = { Velocity = Vector3.zero, AssemblyLinearVelocity = Vector3.zero, AssemblyAngularVelocity = Vector3.zero, Reflectance = 0, Locked = false, Massless = false, Shape = Enum.PartType.Block },
 	Model = { PrimaryPart = nil },
-	Sound = { Volume = 0.5, Playing = false, Looped = false, SoundId = "", TimePosition = 0, PlaybackSpeed = 1, IsPlaying = false },
+	Sound = { Volume = 0.5, Playing = false, Looped = false, SoundId = "", TimePosition = 0, PlaybackSpeed = 1, IsPlaying = false, RollOffMinDistance = 10, RollOffMaxDistance = 10000, TimeLength = 0 },
 	ClickDetector = { MaxActivationDistance = 32 },
 	ProximityPrompt = { ActionText = "Interact", ObjectText = "", MaxActivationDistance = 10, HoldDuration = 0, KeyboardKeyCode = Enum.KeyCode.E, Enabled = true },
 	Player = { UserId = 1, DisplayName = "Player1", AccountAge = 365, MembershipType = Enum.MembershipType.None, Team = nil, Neutral = true, RespawnLocation = nil },
@@ -1080,6 +1081,7 @@ Inst.__newindex = function(self, key, value)
 		local parent = value and check(value, "Parent must be an Instance or nil") or nil
 		if parent == id then error("Attempt to set " .. N.name(id) .. " as its own parent", 2) end
 		N.set_parent(id, parent)
+		sound_moved(id)
 		if before then fire(before, "ChildRemoved", self) end
 		if parent then fire(parent, "ChildAdded", self) end
 		fire(id, "AncestryChanged", self, value)
@@ -1213,9 +1215,11 @@ function methods:Destroy()
 	local id = check(self)
 	if id == GAME then return end
 	local parent = N.parent(id)
+	if props[id] and props[id].IsPlaying then N.sound_stop(id) end
 	fire(id, "Destroying")
 	for _, d in ipairs(methods.GetDescendants(self)) do
 		local did = rawget(d, "__id")
+		if props[did] and props[did].IsPlaying then N.sound_stop(did) end
 		signals[did] = nil
 		props[did] = nil
 	end
@@ -1283,11 +1287,14 @@ function methods:GetPivot()
 	if id == character_id and root_part_id then return get_native(root_part_id, "CFrame") end
 	local primary = self.PrimaryPart
 	if primary then return primary.CFrame end
-	local parts = model_parts(self)
-	if #parts == 0 then return CFrame.identity end
-	local sum = Vector3.zero
-	for _, p in ipairs(parts) do sum += p.Position end
-	return CFrame.new(sum / #parts)
+	-- a model's pivot, once known, is kept (as Roblox keeps WorldPivot) and moves with PivotTo
+	local kept = props[id] and props[id].__pivot
+	if kept then return kept end
+	local x, y, z = N.parts_middle(id)
+	local pivot = x and CFrame.new(x, y, z) or CFrame.identity
+	props[id] = props[id] or {}
+	props[id].__pivot = pivot
+	return pivot
 end
 function methods:PivotTo(target)
 	local id = check(self)
@@ -1303,8 +1310,10 @@ function methods:PivotTo(target)
 		set_native(root_part_id, "CFrame", delta * get_native(root_part_id, "CFrame"))
 		return
 	end
-	for _, p in ipairs(model_parts(self)) do
-		set_native(rawget(p, "__id"), "CFrame", delta * get_native(rawget(p, "__id"), "CFrame"))
+	N.move_parts(id, delta:GetComponents())
+	if not self.PrimaryPart then
+		props[id] = props[id] or {}
+		props[id].__pivot = target
 	end
 end
 methods.SetPrimaryPartCFrame = methods.PivotTo
@@ -1445,22 +1454,148 @@ function methods:InvokeClient(_, ...)
 	if f then return f(...) end
 end
 
--- sounds and effects: no sound yet, but they shouldn't stop a script
-function methods:Play()
-	local id = check(self)
+-- sounds: played by the editor from the project's copy of the file (imported into Roblox/Sounds)
+local sound_started = {} -- sound id -> when it started, and from where, for TimePosition
+local function sound_prop(id, key)
+	return wrap(id)[key]
+end
+local function play_sound(id, from)
 	props[id] = props[id] or {}
 	props[id].Playing, props[id].IsPlaying = true, true
-	fire(id, "Played")
+	from = from or 0
+	sound_started[id] = { now, from }
+	local volume = tonumber(sound_prop(id, "Volume")) or 0.5
+	local speed = tonumber(sound_prop(id, "PlaybackSpeed")) or 1
+	local near = tonumber(sound_prop(id, "RollOffMinDistance")) or 10
+	local far = tonumber(sound_prop(id, "RollOffMaxDistance")) or 10000
+	N.sound_play(id, tostring(sound_prop(id, "SoundId") or ""), volume, speed, sound_prop(id, "Looped") == true, from, near, far)
+	fire(id, "Played", sound_prop(id, "SoundId"))
+end
+local function stop_sound(id, event)
+	props[id] = props[id] or {}
+	local was = props[id].IsPlaying
+	props[id].Playing, props[id].IsPlaying = false, false
+	sound_started[id] = nil
+	N.sound_stop(id)
+	if was and event then fire(id, event, sound_prop(id, "SoundId")) end
+end
+local function sound_position(id)
+	local started = sound_started[id]
+	if not started then return (props[id] and props[id].TimePosition) or 0 end
+	return started[2] + (now - started[1]) * (tonumber(sound_prop(id, "PlaybackSpeed")) or 1)
+end
+special.Sound = {
+	get = function(id, key)
+		if key == "TimePosition" then return sound_position(id) end
+		if key == "IsPaused" then return not (props[id] and props[id].IsPlaying) end
+	end,
+	set = function(id, key, v)
+		props[id] = props[id] or {}
+		if key == "Playing" then
+			if v and not props[id].IsPlaying then play_sound(id) elseif not v and props[id].IsPlaying then stop_sound(id, "Paused") end
+			return true
+		end
+		props[id][key] = v
+		if props[id].IsPlaying then
+			if key == "Volume" or key == "PlaybackSpeed" then
+				N.sound_set(id, tonumber(sound_prop(id, "Volume")) or 0.5, tonumber(sound_prop(id, "PlaybackSpeed")) or 1)
+			elseif key == "SoundId" or key == "Looped" then
+				play_sound(id, sound_position(id))
+			elseif key == "TimePosition" then
+				play_sound(id, tonumber(v) or 0)
+			end
+		end
+		return true
+	end,
+}
+-- the editor says which sounds finished
+local function step_sounds()
+	for _, id in ipairs(N.sound_ended()) do
+		if props[id] and props[id].IsPlaying then
+			props[id].Playing, props[id].IsPlaying = false, false
+			sound_started[id] = nil
+			fire(id, "Ended", sound_prop(id, "SoundId"))
+		end
+	end
+end
+-- where sounds are heard: the world, SoundService, the player's GUI (not storage)
+local function audible(id)
+	local p = N.parent(id)
+	while p do
+		local class = class_of(p)
+		if class == "Workspace" or class == "SoundService" or class == "PlayerGui" then return true end
+		if class == "DataModel" then return false end
+		p = N.parent(p)
+	end
+	return false
+end
+sound_moved = function(id)
+	local list = { wrap(id) }
+	if #N.children(id) > 0 then for _, d in ipairs(methods.GetDescendants(wrap(id))) do table.insert(list, d) end end
+	for _, d in ipairs(list) do
+		local did = rawget(d, "__id")
+		if class_of(did) == "Sound" then
+			local here = audible(did)
+			local playing = props[did] and props[did].IsPlaying
+			if here and not playing and sound_prop(did, "Playing") == true then
+				play_sound(did, 0)
+			elseif not here and playing then
+				N.sound_stop(did)
+				props[did].IsPlaying = false
+				sound_started[did] = nil
+			end
+		end
+	end
+end
+-- sounds saved playing start when the game does, as in Roblox
+local function start_playing_sounds()
+	for _, root in ipairs({ workspace, game:GetService("SoundService") }) do
+		for _, d in ipairs(root:GetDescendants()) do
+			if d.ClassName == "Sound" and d.Playing == true then play_sound(check(d)) end
+		end
+	end
+end
+
+function methods:Play()
+	play_sound(check(self), 0)
 end
 function methods:Stop()
 	local id = check(self)
-	props[id] = props[id] or {}
-	props[id].Playing, props[id].IsPlaying = false, false
-	fire(id, "Stopped")
+	stop_sound(id, "Stopped")
+	props[id].TimePosition = 0
 end
-function methods:Pause() methods.Stop(self) end
-function methods:Resume() methods.Play(self) end
-function methods:Emit() end
+function methods:Pause()
+	local id = check(self)
+	local at = sound_position(id)
+	stop_sound(id, "Paused")
+	props[id].TimePosition = at
+end
+function methods:Resume()
+	local id = check(self)
+	play_sound(id, (props[id] and props[id].TimePosition) or 0)
+	fire(id, "Resumed")
+end
+function methods:Emit(count)
+	N.particle_emit(check(self), math.max(0, math.floor(tonumber(count) or 16)))
+end
+-- emitters' settings scripts change reach the particles drawn
+special.ParticleEmitter = {
+	get = function() return nil end,
+	set = function(id, key, v)
+		if type(v) == "boolean" or type(v) == "number" then
+			N.particle_set(id, key, v)
+		elseif type(v) == "table" and v.Min ~= nil then
+			N.particle_set(id, key, { v.Min, v.Max })
+		elseif type(v) == "table" and v.Keypoints and v.Keypoints[1] and type(v.Keypoints[1].Value) == "number" then
+			local flat = {}
+			for _, k in ipairs(v.Keypoints) do
+				table.insert(flat, k.Time) table.insert(flat, k.Value) table.insert(flat, k.Envelope or 0)
+			end
+			N.particle_set(id, key, flat)
+		end
+		return false
+	end,
+}
 function methods:Clear() end
 
 -- ============================================================================================
@@ -1772,7 +1907,7 @@ service_methods("StarterGui", {
 	SetCore = function() end,
 	GetCore = function() return nil end,
 })
-service_methods("SoundService", { PlayLocalSound = function() end })
+service_methods("SoundService", { PlayLocalSound = function(_, sound) if sound then play_sound(check(sound), 0) end end })
 -- text isn't drawn yet, so sizes are a fair guess: about half the text size per letter
 local function text_size(text, size, frame)
 	local lines, longest = 1, 0
@@ -2158,6 +2293,7 @@ end
 -- ---- buttons ----
 local gui_hovered, gui_pressed = nil, nil
 local gui_hits = {}   -- what the mouse can land on, in drawing order: { id, x, y, w, h, clip }
+local world_maps = {} -- SurfaceGui/BillboardGui root -> how the mouse finds its own pixels on it
 local gui_scrolls = {} -- ScrollingFrames, in drawing order: { id, x, y, w, h, clip }
 
 local SCALE_TYPES = { Stretch = 0, Slice = 1, Tile = 2, Fit = 3, Crop = 4 }
@@ -2293,6 +2429,16 @@ local lay_children
 -- one object at (x, y), w x h: noted for drawing and clicking, then what's inside it
 local function place(list, id, class, x, y, w, h, inner, ctx)
 	order_seq += 1
+	-- scrolled or clipped out of sight: nothing of it (or what's inside it) can be seen or
+	-- clicked, so only where it is gets kept, for scripts that ask
+	local outer = ctx.clip
+	if outer and (x >= outer[1] + outer[3] or y >= outer[2] + outer[4] or x + w <= outer[1] or y + h <= outer[2]) then
+		local old = gui_abs[id]
+		gui_abs[id] = { x, y, w, h, ctx.screen }
+		if old and signals[id] and (old[3] ~= w or old[4] ~= h) then fire(id, "Changed:AbsoluteSize") end
+		if old and signals[id] and (old[1] ~= x or old[2] ~= y) then fire(id, "Changed:AbsolutePosition") end
+		return
+	end
 	local alpha = ctx.alpha
 	local entry = { id = id, class = class, x = x, y = y, w = w, h = h, clip = ctx.clip, scale = ctx.scale, alpha = alpha,
 		z = gp(id, "ZIndex"), seq = order_seq }
@@ -2301,7 +2447,7 @@ local function place(list, id, class, x, y, w, h, inner, ctx)
 	gui_abs[id] = { x, y, w, h, ctx.screen }
 	if old and signals[id] and (old[3] ~= w or old[4] ~= h) then fire(id, "Changed:AbsoluteSize") end
 	if old and signals[id] and (old[1] ~= x or old[2] ~= y) then fire(id, "Changed:AbsolutePosition") end
-	if ctx.screen and (BUTTON_CLASS[class] or gp(id, "Active") or class == "TextBox") then
+	if (ctx.screen or world_maps[ctx.root]) and (BUTTON_CLASS[class] or gp(id, "Active") or class == "TextBox") then
 		table.insert(gui_hits, { id = id, x = x, y = y, w = w, h = h, clip = ctx.clip, seq = order_seq, z = entry.z, root = ctx.root })
 	end
 	local clip = ctx.clip
@@ -2468,6 +2614,7 @@ local function world_space(id, class)
 		local origin = cf.Position + nw * (depth / 2 + 0.02) + uw * (height / 2) - rw * (width / 2)
 		local px, py = rw * (width / cw), uw * (-height / ch)
 		G("plane", origin.X, origin.Y, origin.Z, px.X, px.Y, px.Z, py.X, py.Y, py.Z, nw.X, nw.Y, nw.Z, target, cw, ch)
+		world_maps[id] = { plane = true, origin = origin, px = px, py = py, n = nw }
 		return cw, ch
 	end
 	-- BillboardGui: at a part, attachment or model, sized in studs (scale) and pixels (offset)
@@ -2493,6 +2640,12 @@ local function world_space(id, class)
 	if w <= 0 or h <= 0 then return nil end
 	local sizeoff = gp(id, "SizeOffset")
 	G("billboard", anchor.X, anchor.Y, anchor.Z, sizeoff.X * w, -sizeoff.Y * h, w, h, gp(id, "AlwaysOnTop"), target)
+	-- where it lands on screen (its top left), for clicks
+	local vw = N.viewport()
+	local rel = anchor - cam
+	local f = vh / (2 * math.tan(math.rad(fov) / 2) * depth)
+	local cx, cy = vw / 2 + rel:Dot(right) * f + sizeoff.X * w, vh / 2 - rel:Dot(up) * f - sizeoff.Y * h
+	world_maps[id] = { plane = false, x = cx - w / 2, y = cy - h / 2 }
 	return w, h
 end
 
@@ -2518,6 +2671,7 @@ step_gui = function()
 	end)
 	gui_hits = {}
 	gui_scrolls = {}
+	world_maps = {}
 	order_seq = 0
 	local function draw_root(id, w, h, screen)
 		local list = {}
@@ -2539,10 +2693,42 @@ step_gui = function()
 end
 
 -- the topmost thing under the mouse that takes clicks
+-- the mouse on a SurfaceGui or BillboardGui, in that GUI's own pixels (nil: not on it)
+local function mouse_on(root, mx, my, cache)
+	local map = world_maps[root]
+	if not map then return mx, my end
+	if cache[root] ~= nil then local c = cache[root] if c then return c[1], c[2] end return nil end
+	local x, y
+	if map.plane then
+		local px, py, pz, fx, fy, fz, ux, uy, uz, fov = N.camera()
+		local vw, vh = N.viewport()
+		local cam, fwd, up = v3(px, py, pz), v3(fx, fy, fz), v3(ux, uy, uz)
+		local right = fwd:Cross(up).Unit
+		up = right:Cross(fwd).Unit
+		local f = vh / (2 * math.tan(math.rad(fov) / 2))
+		local dir = fwd + right * ((mx - vw / 2) / f) - up * ((my - vh / 2) / f)
+		local facing = dir:Dot(map.n)
+		if facing < 0 then
+			local t = (map.origin - cam):Dot(map.n) / facing
+			if t > 0 then
+				local d = cam + dir * t - map.origin
+				x, y = d:Dot(map.px) / map.px:Dot(map.px), d:Dot(map.py) / map.py:Dot(map.py)
+			end
+		end
+	else
+		x, y = mx - map.x, my - map.y
+	end
+	cache[root] = x and { x, y } or false
+	return x, y
+end
+
 local function gui_under(mx, my)
 	local best = nil
+	local cache = {}
 	for _, hit in ipairs(gui_hits) do
-		local inside = mx >= hit.x and my >= hit.y and mx < hit.x + hit.w and my < hit.y + hit.h
+		local hx, hy = mouse_on(hit.root, mx, my, cache)
+		local inside = hx and hx >= hit.x and hy >= hit.y and hx < hit.x + hit.w and hy < hit.y + hit.h
+		local mx, my = hx, hy
 		local c = hit.clip
 		if inside and c then inside = mx >= c[1] and my >= c[2] and mx < c[1] + c[3] and my < c[2] + c[4] end
 		if inside and N.exists(hit.id) then best = hit.id end
@@ -2788,7 +2974,9 @@ function __step(dt, t, began, ended, events)
 		players_ready = true
 		player_joined_yet = true
 		player_joined()
+		start_playing_sounds()
 	end
+	step_sounds()
 
 	-- the character died or came back
 	for _, e in ipairs(events) do

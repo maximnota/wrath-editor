@@ -469,6 +469,58 @@ fn install(lua: &Lua, touch: Rc<RefCell<TouchState>>) -> mlua::Result<()> {
     });
 
     // ---- the tree ----
+    //move_parts(model, delta CFrame as 12 numbers): moves every part in a model by `delta` (in
+    //the world) in one go, for PivotTo; far quicker than part by part from Luau
+    native!("move_parts", |_, (id, c): (EntityId, Variadic<f32>)| {
+        if c.len() < 12 {
+            return Ok(());
+        }
+        let rotation = Mat3::from_cols(Vec3::new(c[3], c[6], c[9]), Vec3::new(c[4], c[7], c[10]), Vec3::new(c[5], c[8], c[11]));
+        let delta = Mat4::from_rotation_translation(Quat::from_mat3(&rotation).normalize(), Vec3::new(c[0], c[1], c[2]));
+        with_world(|w| {
+            //the model's parts, parents before children
+            let mut parts = Vec::new();
+            let mut stack = vec![id];
+            while let Some(at) = stack.pop() {
+                let kids: Vec<EntityId> = with_tree(&w.scene, |t| t.children.get(&Some(at)).cloned().unwrap_or_default());
+                for k in kids.into_iter().rev() {
+                    if w.scene.get(k).is_some_and(|e| e.roblox.as_ref().is_some_and(|r| is_part_class(&r.class))) {
+                        parts.push(k);
+                    }
+                    stack.push(k);
+                }
+            }
+            //where each goes, worked out before any moves (a part under another moves with it)
+            let targets: Vec<(EntityId, Mat4)> = parts.iter().map(|&p| (p, delta * w.scene.world_matrix(p))).collect();
+            for (p, target) in targets {
+                let (_, rotation, position) = target.to_scale_rotation_translation();
+                place(&mut w.scene, p, rotation, position);
+                moved(w, p);
+            }
+        });
+        Ok(())
+    });
+    //the middle of a model's parts (x, y, z), or nothing if it has none
+    native!("parts_middle", |_, id: EntityId| {
+        Ok(with_world(|w| {
+            let mut sum = Vec3::ZERO;
+            let mut n = 0;
+            let mut stack = vec![id];
+            while let Some(at) = stack.pop() {
+                let kids: Vec<EntityId> = with_tree(&w.scene, |t| t.children.get(&Some(at)).cloned().unwrap_or_default());
+                for k in kids {
+                    if w.scene.get(k).is_some_and(|e| e.roblox.as_ref().is_some_and(|r| is_part_class(&r.class))) {
+                        sum += w.scene.world_matrix(k).w_axis.truncate();
+                        n += 1;
+                    }
+                    stack.push(k);
+                }
+            }
+            (n > 0).then(|| sum / n as f32).map(|m| vec![m.x, m.y, m.z]).unwrap_or_default()
+        })
+        .map(Variadic::from_iter)
+        .unwrap_or_default())
+    });
     native!("children", |lua, id: EntityId| {
         let ids: Vec<EntityId> = with_world(|w| {
             let holder = nil_holder(&w.scene);
@@ -934,6 +986,41 @@ fn install(lua: &Lua, touch: Rc<RefCell<TouchState>>) -> mlua::Result<()> {
         })
         .unwrap_or_default();
         lua.create_sequence_from(ids)
+    });
+    native!("sound_play", |_, (id, content, volume, speed, looped, from, near, far): (EntityId, String, f32, f32, bool, f32, f32, f32)| {
+        with_world(|w| w.sounds.push(super::SoundCmd::Play { entity: id, content, volume, speed, looped, from, rolloff: (near, far) }));
+        Ok(())
+    });
+    native!("sound_stop", |_, id: EntityId| {
+        with_world(|w| w.sounds.push(super::SoundCmd::Stop(id)));
+        Ok(())
+    });
+    native!("sound_set", |_, (id, volume, speed): (EntityId, f32, f32)| {
+        with_world(|w| w.sounds.push(super::SoundCmd::Set { entity: id, volume, speed }));
+        Ok(())
+    });
+    native!("particle_emit", |_, (id, count): (EntityId, u32)| {
+        with_world(|w| w.particle_bursts.push((id, count.min(1000))));
+        Ok(())
+    });
+    native!("particle_set", |_, (id, key, value): (EntityId, String, Value)| {
+        let json = match value {
+            Value::Boolean(b) => serde_json::Value::Bool(b),
+            Value::Integer(i) => serde_json::json!(i),
+            Value::Number(n) => serde_json::json!(n),
+            Value::Table(t) => {
+                //NumberRange / NumberSequence come as flat lists of numbers
+                let list: Vec<f64> = t.sequence_values::<f64>().filter_map(Result::ok).collect();
+                serde_json::json!({ "v": list })
+            }
+            _ => return Ok(()),
+        };
+        with_world(|w| w.particle_changes.push((id, key, json)));
+        Ok(())
+    });
+    native!("sound_ended", |lua, ()| {
+        let ended = with_world(|w| std::mem::take(&mut w.sounds_ended)).unwrap_or_default();
+        lua.create_sequence_from(ended)
     });
     native!("gui_mouse", |_, taken: bool| {
         with_world(|w| w.gui_mouse = taken);

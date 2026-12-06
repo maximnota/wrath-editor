@@ -69,18 +69,35 @@ pub struct CameraInfo {
     /// Vertical field of view, in degrees.
     pub fov: f32,
     pub view: Vec2,
+    /// World to clip space (projection * view), for turning the mouse into a world point.
+    pub view_proj: glam::Mat4,
 }
 
 impl Default for CameraInfo {
     fn default() -> Self {
-        Self { position: Vec3::ZERO, forward: -Vec3::Z, up: Vec3::Y, fov: 70.0, view: Vec2::new(1280.0, 720.0) }
+        Self { position: Vec3::ZERO, forward: -Vec3::Z, up: Vec3::Y, fov: 70.0, view: Vec2::new(1280.0, 720.0), view_proj: glam::Mat4::IDENTITY }
     }
 }
 
 impl CameraInfo {
     pub fn of(engine: &Engine, view: Vec2) -> Self {
         let c = &engine.camera;
-        Self { position: c.position, forward: c.front.normalize_or_zero(), up: c.up, fov: c.fov, view }
+        let view_proj = c.projection_matrix(view.x / view.y.max(1.0)) * c.view_matrix();
+        Self { position: c.position, forward: c.front.normalize_or_zero(), up: c.up, fov: c.fov, view, view_proj }
+    }
+
+    /// Where a point of the view (pixels from its top left) meets the z = 0 plane, the plane 2D
+    /// games are on. None if the camera looks along that plane.
+    pub fn on_ground_plane(&self, at: Vec2) -> Option<Vec3> {
+        let ndc = Vec2::new(at.x / self.view.x.max(1.0) * 2.0 - 1.0, 1.0 - at.y / self.view.y.max(1.0) * 2.0);
+        let inverse = self.view_proj.inverse();
+        let near = inverse.project_point3(ndc.extend(-1.0));
+        let far = inverse.project_point3(ndc.extend(1.0));
+        let dir = far - near;
+        if dir.z.abs() < 1e-6 {
+            return None;
+        }
+        Some(near + dir * (-near.z / dir.z))
     }
 }
 
@@ -89,22 +106,13 @@ impl CameraInfo {
 pub struct Gui {
     fonts: HashMap<(String, u16, bool), Option<FontId>>,
     images: HashMap<String, Option<(TextureId, Vec2)>>,
-    /// Whether each world GUI's part was hidden behind others, and the frame that was checked
-    /// (a ray through thousands of parts is too slow for every frame).
-    hidden: HashMap<EntityId, (bool, u64)>,
-    frame: u64,
-    /// The parts that hide world GUIs (solid, not see-through), refreshed now and then.
-    blockers: Vec<Blocker>,
-    blockers_frame: Option<u64>,
+    /// The emoji font (once looked for), and each emoji's picture.
+    emoji_font: Option<Option<crate::emoji::Font>>,
+    emoji: HashMap<char, Option<TextureId>>,
 }
 
-/// A part as a box: where it is, its rotation the other way round and half its size.
-struct Blocker {
-    id: EntityId,
-    position: Vec3,
-    inverse: glam::Quat,
-    half: Vec3,
-}
+/// Emoji pictures for one text: drawn in its place, a square as tall as the text size.
+type Emoji = HashMap<char, TextureId>;
 
 /// The size fonts are drawn into their atlas at; text is scaled from it.
 const FONT_PIXELS: f32 = 48.0;
@@ -125,6 +133,27 @@ impl Gui {
         font.unwrap_or(fallback)
     }
 
+    /// Pictures for the emoji in `text` (none for those the font hasn't got).
+    fn emoji_in(&mut self, engine: &mut Engine, project: &Path, text: &str) -> Emoji {
+        let mut found = Emoji::new();
+        for c in text.chars().filter(|&c| crate::emoji::is_emoji(c)) {
+            let texture = match self.emoji.get(&c) {
+                Some(t) => *t,
+                None => {
+                    let font = self.emoji_font.get_or_insert_with(|| crate::emoji::Font::load(&crate::emoji::font_path(project)));
+                    let size = crate::emoji::PIXELS;
+                    let t = font.as_ref().and_then(|f| f.draw(c)).and_then(|px| engine.add_texture_rgba(size, size, &px, false).ok());
+                    self.emoji.insert(c, t);
+                    t
+                }
+            };
+            if let Some(t) = texture {
+                found.insert(c, t);
+            }
+        }
+        found
+    }
+
     fn image(&mut self, engine: &mut Engine, project: &Path, content: &str) -> Option<(TextureId, Vec2)> {
         if let Some(image) = self.images.get(content) {
             return *image;
@@ -139,29 +168,10 @@ impl Gui {
     }
 
     /// Draws a frame's GUI commands over the game view `view` (in window points).
-    pub fn draw(&mut self, engine: &mut Engine, project: &Path, scene: &Scene, character: Option<EntityId>, view: Rect, commands: &[Cmd], fallback: FontId) {
-        self.frame += 1;
+    pub fn draw(&mut self, engine: &mut Engine, project: &Path, scene: &Scene, _character: Option<EntityId>, view: Rect, commands: &[Cmd], fallback: FontId) {
         if commands.is_empty() {
             return;
         }
-        let frame = self.frame;
-        if self.blockers_frame.is_none_or(|f| frame - f >= 60) {
-            self.blockers = blockers(scene, character);
-            self.blockers_frame = Some(frame);
-        }
-        let mut checks = std::mem::take(&mut self.hidden);
-        let solid = std::mem::take(&mut self.blockers);
-        let mut hidden = |point: Vec3, part: Option<EntityId>, camera: Vec3| -> bool {
-            let Some(part) = part else { return false };
-            match checks.get(&part) {
-                Some(&(seen, when)) if frame - when < 12 && frame.wrapping_add(part) % 12 != 0 => seen,
-                _ => {
-                    let seen = blocked(&solid, camera, point, part);
-                    checks.insert(part, (seen, frame));
-                    seen
-                }
-            }
-        };
         let origin = view.min();
         //Some(transform, offset): drawing; None: this space can't be seen
         let mut space: Option<(Option<Mat3>, Vec2)> = Some((None, origin));
@@ -169,19 +179,36 @@ impl Gui {
         for cmd in commands {
             if let Cmd::Space(s) = cmd {
                 space = match s {
-                    Space::Screen => Some((None, origin)),
-                    Space::Plane { origin: o, right, down, normal, part, size } => {
+                    Space::Screen => {
+                        engine.ui_transform(None);
+                        Some((None, origin))
+                    }
+                    Space::Plane { origin: o, right, down, normal, part: _, size } => {
                         let centre = *o + *right * size.x * 0.5 + *down * size.y * 0.5;
                         let facing = (camera - centre).dot(*normal) > 0.0;
                         let near = (camera - centre).length() < 400.0;
-                        (facing && near && !hidden(centre, *part, camera)).then(|| (Some(engine.world_plane_transform(*o, *right, *down)), Vec2::ZERO))
+                        //the scene's depth hides it wherever something is in front, pixel by pixel
+                        if facing && near {
+                            engine.ui_world_plane(*o, *right, *down);
+                            Some((Some(Mat3::IDENTITY), Vec2::ZERO))
+                        } else {
+                            engine.ui_transform(None);
+                            None
+                        }
                     }
-                    Space::Billboard { anchor, offset, size, on_top, part } => engine
-                        .world_to_screen(*anchor)
-                        .filter(|_| *on_top || !hidden(*anchor, *part, camera))
-                        .map(|p| (None, p - *size * 0.5 + *offset)),
+                    Space::Billboard { anchor, offset, size, on_top, part } => {
+                        engine.ui_transform(None);
+                        let at = engine.world_to_screen(*anchor).map(|p| (None, p - *size * 0.5 + *offset));
+                        if at.is_some() && !*on_top {
+                            //measured from the near side of its part, so the part itself doesn't hide it
+                            let radius = part.map_or(0.0, |p| scene.world_matrix(p).to_scale_rotation_translation().0.abs().length() * 0.5);
+                            let to_camera = camera - *anchor;
+                            let pull = radius.min(to_camera.length() * 0.9);
+                            engine.ui_depth_at(Some(*anchor + to_camera.normalize_or_zero() * pull));
+                        }
+                        at
+                    }
                 };
-                engine.ui_transform(space.and_then(|s| s.0));
                 continue;
             }
             let Some((transform, offset)) = space else { continue };
@@ -219,15 +246,14 @@ impl Gui {
                 }
                 Cmd::Text { rect, clip: c, color, text, style } => {
                     let font = self.font(engine, project, style, fallback);
+                    let emoji = if text.chars().any(crate::emoji::is_emoji) { self.emoji_in(engine, project, text) } else { Emoji::new() };
                     engine.ui_clip(clip(c).or(transform.is_none().then_some(view)));
-                    draw_text(engine, font, at(rect), *color, text, style);
+                    draw_text(engine, font, at(rect), *color, text, style, &emoji);
                 }
             }
         }
         engine.ui_transform(None);
         engine.ui_clip(None);
-        self.hidden = checks;
-        self.blockers = solid;
     }
 }
 
@@ -237,53 +263,6 @@ fn intersect(a: Rect, b: Rect) -> Rect {
     let x1 = (a.x + a.w).min(b.x + b.w);
     let y1 = (a.y + a.h).min(b.y + b.h);
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
-}
-
-/// The solid, visible parts of the place, other than the character's.
-fn blockers(scene: &Scene, character: Option<EntityId>) -> Vec<Blocker> {
-    scene.entities.iter()
-        .filter(|e| e.shape != crate::scene::Shape::None && e.roblox.as_ref().is_some_and(|r| r.transparency < 0.5))
-        .filter(|e| character.is_none_or(|c| !scene.is_descendant(e.id, c)) && scene.active_in_hierarchy(e.id))
-        .map(|e| {
-            let (scale, rotation, position) = scene.world_matrix(e.id).to_scale_rotation_translation();
-            Blocker { id: e.id, position, inverse: rotation.inverse(), half: scale.abs() * 0.5 }
-        })
-        .collect()
-}
-
-/// Whether a part other than `own` is between the camera and `point`.
-fn blocked(solid: &[Blocker], camera: Vec3, point: Vec3, own: EntityId) -> bool {
-    let to = point - camera;
-    let length = to.length() - 0.6;
-    if length < 0.5 {
-        return false;
-    }
-    let dir = to.normalize();
-    solid.iter().any(|b| {
-        if b.id == own {
-            return false;
-        }
-        let (o, d) = (b.inverse * (camera - b.position), b.inverse * dir);
-        let (mut near, mut far) = (0.0f32, length);
-        for i in 0..3 {
-            if d[i].abs() < 1e-8 {
-                if o[i].abs() > b.half[i] {
-                    return false;
-                }
-                continue;
-            }
-            let (mut t1, mut t2) = ((-b.half[i] - o[i]) / d[i], (b.half[i] - o[i]) / d[i]);
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            near = near.max(t1);
-            far = far.min(t2);
-            if near > far {
-                return false;
-            }
-        }
-        true
-    })
 }
 
 /// An image's file in the project: "rbxassetid://123" and the like were downloaded at import
@@ -394,7 +373,45 @@ fn draw_image(engine: &mut Engine, texture: TextureId, size: Vec2, rect: Rect, c
 }
 
 /// Breaks text into lines: at its line breaks and, when wrapped, between words that don't fit `width`.
-fn lines(engine: &Engine, font: FontId, text: &str, size: f32, wrap: Option<f32>) -> Vec<String> {
+/// A piece of a line: text in the font, or an emoji picture.
+enum Piece<'a> {
+    Text(&'a str),
+    Emoji(TextureId),
+}
+
+fn pieces<'a>(line: &'a str, emoji: &Emoji) -> Vec<Piece<'a>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (at, c) in line.char_indices() {
+        let picture = emoji.get(&c);
+        if picture.is_some() || (!emoji.is_empty() && crate::emoji::is_invisible(c)) {
+            if at > start {
+                out.push(Piece::Text(&line[start..at]));
+            }
+            if let Some(t) = picture {
+                out.push(Piece::Emoji(*t));
+            }
+            start = at + c.len_utf8();
+        }
+    }
+    if start < line.len() {
+        out.push(Piece::Text(&line[start..]));
+    }
+    out
+}
+
+/// How wide a line is, its emoji counted as squares.
+fn line_width(engine: &Engine, font: FontId, size: f32, line: &str, emoji: &Emoji) -> f32 {
+    if emoji.is_empty() {
+        return engine.ui_text_width(font, size, line);
+    }
+    pieces(line, emoji).iter().map(|p| match p {
+        Piece::Text(t) => engine.ui_text_width(font, size, t),
+        Piece::Emoji(_) => size,
+    }).sum()
+}
+
+fn lines(engine: &Engine, font: FontId, text: &str, size: f32, wrap: Option<f32>, emoji: &Emoji) -> Vec<String> {
     let mut out = Vec::new();
     for paragraph in text.split('\n') {
         let Some(width) = wrap else {
@@ -404,7 +421,7 @@ fn lines(engine: &Engine, font: FontId, text: &str, size: f32, wrap: Option<f32>
         let mut line = String::new();
         for word in paragraph.split(' ') {
             let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && engine.ui_text_width(font, size, &candidate) > width + 0.5 {
+            if !line.is_empty() && line_width(engine, font, size, &candidate, emoji) > width + 0.5 {
                 out.push(std::mem::take(&mut line));
                 line = word.to_string();
             } else {
@@ -417,12 +434,12 @@ fn lines(engine: &Engine, font: FontId, text: &str, size: f32, wrap: Option<f32>
 }
 
 /// The largest whole text size (up to Roblox's 100) at which the text fits the rect.
-fn scaled_size(engine: &Engine, font: FontId, text: &str, rect: Rect, style: &TextStyle) -> f32 {
+fn scaled_size(engine: &Engine, font: FontId, text: &str, rect: Rect, style: &TextStyle, emoji: &Emoji) -> f32 {
     let fits = |size: f32| {
         let wrap = style.wrapped.then_some(rect.w);
-        let lines = lines(engine, font, text, size, wrap);
+        let lines = lines(engine, font, text, size, wrap, emoji);
         let height = lines.len() as f32 * size * style.line_height;
-        height <= rect.h + 0.5 && lines.iter().all(|l| engine.ui_text_width(font, size, l) <= rect.w + 0.5)
+        height <= rect.h + 0.5 && lines.iter().all(|l| line_width(engine, font, size, l, emoji) <= rect.w + 0.5)
     };
     let (mut low, mut high) = (1.0f32, style.size.clamp(1.0, 100.0));
     if fits(high) {
@@ -439,15 +456,15 @@ fn scaled_size(engine: &Engine, font: FontId, text: &str, rect: Rect, style: &Te
     low
 }
 
-fn draw_text(engine: &mut Engine, font: FontId, rect: Rect, color: Vec4, text: &str, style: &TextStyle) {
+fn draw_text(engine: &mut Engine, font: FontId, rect: Rect, color: Vec4, text: &str, style: &TextStyle, emoji: &Emoji) {
     if text.trim().is_empty() || color.w <= 0.004 {
         return;
     }
-    let size = if style.scaled { scaled_size(engine, font, text, rect, style) } else { style.size };
+    let size = if style.scaled { scaled_size(engine, font, text, rect, style, emoji) } else { style.size };
     if size < 1.0 {
         return;
     }
-    let lines = lines(engine, font, text, size, style.wrapped.then_some(rect.w));
+    let lines = lines(engine, font, text, size, style.wrapped.then_some(rect.w), emoji);
     let (_, line_height) = engine.ui_font_metrics(font);
     let advance = size * style.line_height.max(0.1);
     let block = lines.len() as f32 * advance;
@@ -459,23 +476,49 @@ fn draw_text(engine: &mut Engine, font: FontId, rect: Rect, color: Vec4, text: &
     //the font's lines are a little taller than the text size: centre them on each line
     let nudge = (advance - line_height * size) / 2.0;
     for (i, line) in lines.iter().enumerate() {
-        let width = engine.ui_text_width(font, size, line);
+        let width = line_width(engine, font, size, line, emoji);
         let x = match style.align.0 {
             0 => rect.x,
             2 => rect.x + rect.w - width,
             _ => rect.x + (rect.w - width) / 2.0,
         };
-        let at = Vec2::new(x, top + i as f32 * advance + nudge);
+        let line_top = top + i as f32 * advance;
+        let at = Vec2::new(x, line_top + nudge);
+        let parts = pieces(line, emoji);
+        //the outline first (emoji have none), then the text over it
         if let Some((stroke, thickness)) = style.stroke {
             if stroke.w > 0.004 && thickness > 0.0 {
                 let steps = if thickness > 2.0 { 16 } else { 8 };
                 for k in 0..steps {
                     let angle = k as f32 / steps as f32 * std::f32::consts::TAU;
-                    engine.ui_text(font, at + Vec2::new(angle.cos(), angle.sin()) * thickness, size, stroke, line);
+                    let offset = Vec2::new(angle.cos(), angle.sin()) * thickness;
+                    let mut pen = at.x;
+                    for p in &parts {
+                        match p {
+                            Piece::Text(t) => {
+                                engine.ui_text(font, Vec2::new(pen, at.y) + offset, size, stroke, t);
+                                pen += engine.ui_text_width(font, size, t);
+                            }
+                            Piece::Emoji(_) => pen += size,
+                        }
+                    }
                 }
             }
         }
-        engine.ui_text(font, at, size, color, line);
+        let mut pen = at.x;
+        for p in &parts {
+            match p {
+                Piece::Text(t) => {
+                    engine.ui_text(font, Vec2::new(pen, at.y), size, color, t);
+                    pen += engine.ui_text_width(font, size, t);
+                }
+                Piece::Emoji(texture) => {
+                    let box_top = line_top + (advance - size) / 2.0;
+                    engine.ui_image(*texture, Rect::new(pen, box_top, size, size), Vec4::new(1.0, 1.0, 1.0, color.w));
+                    pen += size;
+                }
+            }
+        }
     }
 }
 

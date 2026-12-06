@@ -68,10 +68,37 @@ struct Body {
     model: EntityId,
     humanoid: EntityId,
     root_part: EntityId,
+    head: EntityId,
     /// Left arm, right arm, left leg, right leg: each part, the shoulder or hip it swings
     /// from (in the model), and how far below that its middle is.
     limbs: [(EntityId, Vec3, f32); 4],
 }
+
+/// Where the head turns from (in the model), and how far above that its middle is.
+const NECK: Vec3 = Vec3::new(0.0, 4.05, 0.0);
+const HEAD_SIZE: Vec3 = Vec3::new(1.25, 1.2, 1.2);
+
+/// How much of each pose the figure is in, eased from frame to frame so it never snaps from
+/// one to the next (the way an animation blend tree cross-fades).
+#[derive(Default)]
+struct Blend {
+    /// Walking: 0 standing, 1 at full speed.
+    walk: f32,
+    /// In the air.
+    air: f32,
+    /// The dip after landing, from 1 (a big drop) down to 0.
+    land: f32,
+    /// Seconds played, for breathing.
+    time: f32,
+}
+
+/// Game-feel allowances: a jump still works this long after walking off a ledge ("coyote
+/// time"), and a jump pressed this long before landing happens on landing (a jump buffer).
+const COYOTE_TIME: f32 = 0.1;
+const JUMP_BUFFER: f32 = 0.12;
+/// How quickly walking speed catches up with the stick, on the ground and in the air (per second).
+const GROUND_GRIP: f32 = 30.0;
+const AIR_GRIP: f32 = 8.0;
 
 pub struct Character {
     physics: PhysicsWorld,
@@ -88,6 +115,14 @@ pub struct Character {
     /// Which way the figure faces (yaw, radians).
     facing: f32,
     stride: f32,
+    /// Sideways speed (the vertical part is `fall_speed`).
+    velocity: Vec3,
+    /// Seconds since last on the ground, and since jump was last pressed.
+    air_time: f32,
+    jump_pressed: f32,
+    blend: Blend,
+    /// How far back the camera is: pulled in at once when something's in the way, eased back out.
+    camera_distance: f32,
     body: Body,
     camera: Option<EntityId>,
     /// Each solid part's collider, so parts scripts move or remove can be updated.
@@ -166,13 +201,18 @@ impl Character {
             zoom: 12.5,
             facing: yaw,
             stride: 0.0,
+            velocity: Vec3::ZERO,
+            air_time: 0.0,
+            jump_pressed: f32::MAX,
+            blend: Blend::default(),
+            camera_distance: 12.5,
             body,
             camera,
             colliders,
             dead_for: None,
             forced: None,
         };
-        character.pose(scene);
+        character.pose(scene, 0.0);
         character
     }
 
@@ -256,6 +296,7 @@ impl Character {
         if let Some(to) = player.teleport.take() {
             self.position = to;
             self.fall_speed = 0.0;
+            self.velocity = Vec3::ZERO;
         }
         let (walk_speed, jump_power) = (player.walk_speed.max(0.0), player.jump_power.max(0.0));
 
@@ -269,8 +310,13 @@ impl Character {
         let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
         let wish = (right * controls.walk.x + forward * controls.walk.y).normalize_or_zero();
 
-        if self.grounded && controls.jump && jump_power > 0.0 {
+        self.jump_pressed = if controls.jump { 0.0 } else { self.jump_pressed + dt };
+        self.air_time = if self.grounded { 0.0 } else { self.air_time + dt };
+        let can_jump = self.air_time <= COYOTE_TIME && self.fall_speed >= 0.0;
+        if can_jump && self.jump_pressed <= JUMP_BUFFER && jump_power > 0.0 {
             self.fall_speed = -jump_power;
+            self.jump_pressed = f32::MAX;
+            self.air_time = COYOTE_TIME + 1.0; //no second jump off the same ground
         } else if self.grounded {
             //standing: snapping to the ground holds it down; pushing down too sinks it into
             //the floor, and then it can't step up onto things
@@ -278,7 +324,11 @@ impl Character {
         } else {
             self.fall_speed += GRAVITY * dt;
         }
-        let wanted = wish * walk_speed * dt + Vec3::NEG_Y * self.fall_speed * dt;
+        //speed eases toward what the stick asks for: quickly on the ground, less so in the air
+        let grip = if self.grounded { GROUND_GRIP } else { AIR_GRIP };
+        self.velocity += (wish * walk_speed - self.velocity) * (1.0 - (-grip * dt).exp());
+        let wanted = self.velocity * dt + Vec3::NEG_Y * self.fall_speed * dt;
+        let was_falling = (!self.grounded).then_some(self.fall_speed);
 
         let shape = Capsule::new_y(HALF_HEIGHT, RADIUS);
         let pose = rm::Pose::from_translation(rv(self.position));
@@ -287,6 +337,17 @@ impl Character {
         let step = gv(moved.translation);
         self.position += step;
         self.grounded = moved.grounded;
+        //walking into a wall: don't keep the speed up against it
+        let (asked, went) = (Vec2::new(wanted.x, wanted.z), Vec2::new(step.x, step.z));
+        if dt > 0.0 && went.length() < asked.length() * 0.5 {
+            self.velocity = Vec3::new(went.x, 0.0, went.y) / dt;
+        }
+        //landing from a fall: a dip, deeper the harder it lands
+        if let Some(speed) = was_falling.filter(|_| self.grounded) {
+            if speed > 20.0 {
+                self.blend.land = self.blend.land.max((speed / 120.0).clamp(0.25, 1.0));
+            }
+        }
         if self.grounded && self.fall_speed > 0.0 {
             self.fall_speed = 0.0;
         }
@@ -314,36 +375,84 @@ impl Character {
             self.facing += turn * (dt * 14.0).min(1.0);
         }
         let walked = Vec2::new(step.x, step.z).length();
-        self.stride = if walked > 1e-4 && self.grounded { self.stride + walked * 0.55 } else { self.stride * (1.0 - dt * 10.0).max(0.0) };
-        self.pose(scene);
+        //legs keep in step with the ground covered; standing, they settle back together
+        self.stride = if walked > 1e-4 && self.grounded {
+            self.stride + walked * 0.5
+        } else {
+            let settled = (self.stride / std::f32::consts::PI).round() * std::f32::consts::PI;
+            settled + (self.stride - settled) * (-dt * 10.0).exp()
+        };
+        let pace = if dt > 0.0 && self.grounded { walked / dt / walk_speed.max(1.0) } else { 0.0 };
+        let ease = |value: &mut f32, target: f32, rate: f32| *value += (target - *value) * (1.0 - (-rate * dt).exp());
+        ease(&mut self.blend.walk, pace.min(1.0), 12.0);
+        //a moment off the ground (a step down, a bump) isn't a jump
+        let airborne = self.dead_for.is_none() && (self.air_time > 0.08 || self.fall_speed < 0.0);
+        ease(&mut self.blend.air, if airborne { 1.0 } else { 0.0 }, if airborne { 10.0 } else { 18.0 });
+        self.blend.land *= (-dt * 7.0).exp();
+        self.blend.time += dt;
+        self.pose(scene, dt);
     }
 
     /// Puts the figure and the camera where the character is.
-    fn pose(&mut self, scene: &mut Scene) {
+    fn pose(&mut self, scene: &mut Scene, dt: f32) {
         let feet = self.position - Vec3::Y * (HEIGHT / 2.0);
         let first_person = self.first_person();
-        //dead: tipped over backwards
-        let topple = self.dead_for.map_or(0.0, |t| (t * 4.0).min(1.0) * -90.0);
+        let Blend { walk, air, land, time } = self.blend;
+        let alive = if self.dead_for.is_some() { 0.0 } else { 1.0 };
+        let idle = (1.0 - walk) * (1.0 - air) * alive;
+        let breath = (time * 1.9).sin();
+        let side = self.stride.sin();
+
+        //the whole figure: bobbing with each step, leaning into the walk, dipping on landing,
+        //and toppling over (forwards) when it dies
+        let topple = self.dead_for.map_or(0.0, |t| {
+            let t = (t * 2.5).min(1.0);
+            1.0 - (1.0 - t) * (1.0 - t) //eases out, like falling under its own weight
+        }) * -90.0;
+        let bob = walk * (1.0 - side.abs()) * 0.14 + idle * breath * 0.025 - land * 0.35;
+        let lean = -8.0 * walk * (1.0 - air) + topple;
         let parent = scene.parent_matrix(self.body.model);
         if let Some(model) = scene.get_mut(self.body.model) {
-            let world = Mat4::from_translation(feet) * Mat4::from_rotation_y(self.facing) * Mat4::from_rotation_x(topple.to_radians());
+            let world = Mat4::from_translation(feet + Vec3::Y * bob) * Mat4::from_rotation_y(self.facing) * Mat4::from_rotation_x(lean.to_radians());
             model.transform.set_from_matrix(parent.inverse() * world);
             model.active = !first_person;
         }
-        let swing = if self.grounded && self.dead_for.is_none() { self.stride.sin() * 45.0 } else { 0.0 };
-        let arms_up = if self.grounded || self.dead_for.is_some() { 0.0 } else { 150.0 };
-        for (i, (limb, pivot, reach)) in self.body.limbs.iter().enumerate() {
-            let angle: f32 = match i {
-                0 => swing - arms_up,
-                1 => -swing - arms_up,
-                2 => -swing,
-                _ => swing,
-            };
+
+        //arms and legs: a walk cycle, a jump pose and a little sway standing, mixed by the blend
+        let swing = side * 42.0 * walk * alive;
+        let rising = if self.fall_speed < 0.0 { 1.0 } else { 0.0 };
+        let limbs: [(f32, f32); 4] = [
+            //(forward/back, out to the side), in degrees
+            (swing * (1.0 - air) - (35.0 + 120.0 * rising) * air + breath * 3.0 * idle, -(4.0 + 3.0 * idle * breath + 25.0 * air)),
+            (-swing * (1.0 - air) - (35.0 + 120.0 * rising) * air - breath * 3.0 * idle, 4.0 + 3.0 * idle * breath + 25.0 * air),
+            (-swing * (1.0 - air) - 30.0 * air + land * 25.0, -2.0 * air),
+            (swing * (1.0 - air) + 15.0 * air + land * 25.0, 2.0 * air),
+        ];
+        for ((limb, pivot, reach), (x, z)) in self.body.limbs.iter().zip(limbs) {
+            let turn = Quat::from_euler(EulerRot::XYZ, x.to_radians(), 0.0, z.to_radians());
             if let Some(e) = scene.get_mut(*limb) {
-                //swing about the shoulder or hip
-                e.transform.position = *pivot + Quat::from_rotation_x(angle.to_radians()) * Vec3::new(0.0, *reach, 0.0);
-                e.transform.rotation = Vec3::new(angle, 0.0, 0.0);
+                //swung about the shoulder or hip
+                e.transform.position = *pivot + turn * Vec3::new(0.0, *reach, 0.0);
+                e.transform.rotation = Vec3::new(x, 0.0, z);
             }
+        }
+
+        //the head looks round toward where the camera looks, as far as a neck goes
+        let (look_yaw, look_pitch) = if first_person || self.dead_for.is_some() {
+            (0.0, 0.0)
+        } else {
+            (wrap_angle(self.yaw - self.facing).clamp(-1.0, 1.0) * 0.6, self.pitch.clamp(-0.6, 0.6) * 0.4)
+        };
+        if let Some(head) = scene.get_mut(self.body.head) {
+            let turn = Quat::from_euler(EulerRot::YXZ, look_yaw, look_pitch + breath * 0.015 * idle, 0.0);
+            let target = NECK + turn * Vec3::new(0.0, HEAD_SIZE.y / 2.0, 0.0);
+            //eased, so it follows the camera rather than snapping with it
+            let k = if dt > 0.0 { 1.0 - (-dt * 10.0).exp() } else { 1.0 };
+            let now = Quat::from_euler(EulerRot::XYZ, head.transform.rotation.x.to_radians(), head.transform.rotation.y.to_radians(), head.transform.rotation.z.to_radians());
+            let turn = now.slerp(turn, k);
+            let (x, y, z) = turn.to_euler(EulerRot::XYZ);
+            head.transform.rotation = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+            head.transform.position = head.transform.position.lerp(target, k);
         }
 
         //third person: back from the head, closer if something's in the way
@@ -359,7 +468,14 @@ impl Character {
         } else {
             distance = 0.0;
         }
-        let eye = head + back * distance;
+        //a wall in the way pulls the camera in at once (it mustn't see through it); it eases
+        //back out once clear, rather than jumping
+        if distance < self.camera_distance || dt <= 0.0 {
+            self.camera_distance = distance;
+        } else {
+            self.camera_distance += (distance - self.camera_distance) * (1.0 - (-dt * 6.0).exp());
+        }
+        let eye = head + back * self.camera_distance;
         if let Some(camera) = self.camera {
             let parent = scene.parent_matrix(camera);
             if let Some(c) = scene.get_mut(camera) {
@@ -395,7 +511,8 @@ fn collider(shape: &Shape, world: Mat4) -> Option<ColliderBuilder> {
 
 /// Adds the figure: Roblox's R6 character, a Model named Player1 in the Workspace holding a
 /// HumanoidRootPart, Torso, Head, arms and legs (all straight under the model, like Roblox) and
-/// a Humanoid.
+/// a Humanoid. The parts are rounded, with a face, a belt and shoes added as small parts under
+/// the head, torso and legs (so they move with them).
 fn add_body(scene: &mut Scene) -> Body {
     let workspace = scene.entities.iter().find(|e| e.roblox.as_ref().is_some_and(|r| r.class == "Workspace")).map(|e| e.id);
     let class = |c: &str| Some(RobloxData { class: c.into(), can_touch: true, ..Default::default() });
@@ -411,13 +528,33 @@ fn add_body(scene: &mut Scene) -> Body {
         e.cast_shadows = color.w > 0.0;
         scene.add(e)
     };
-    let shirt = Vec4::new(0.16, 0.55, 0.52, 1.0);
-    let trousers = Vec4::new(0.2, 0.22, 0.28, 1.0);
-    let skin = Vec4::new(0.95, 0.78, 0.6, 1.0);
+    //a detail on a part, placed and sized in studs (the part's scale is taken back out)
+    let detail = |scene: &mut Scene, on: EntityId, on_size: Vec3, name: &str, shape: &str, at: Vec3, size: Vec3, color: Vec4| {
+        let mut e = Entity { name: name.into(), parent: Some(on), shape: Shape::Primitive(shape.into()), color, roblox: class("Part"), ..Default::default() };
+        e.transform.position = at / on_size;
+        e.transform.scale = size / on_size;
+        if let Some(r) = &mut e.roblox {
+            r.size = Some(size);
+            r.can_touch = false;
+        }
+        e.cast_shadows = false;
+        scene.add(e);
+    };
+    let shirt = Vec4::new(0.13, 0.52, 0.78, 1.0);
+    let trousers = Vec4::new(0.16, 0.18, 0.26, 1.0);
+    let skin = Vec4::new(0.9, 0.7, 0.52, 1.0);
+    let dark = Vec4::new(0.07, 0.07, 0.09, 1.0);
     let root_part = part(scene, "HumanoidRootPart", "cube", Vec3::new(0.0, 3.0, 0.0), Vec3::new(2.0, 2.0, 1.0), Vec4::ZERO);
-    part(scene, "Torso", "cube", Vec3::new(0.0, 3.0, 0.0), Vec3::new(2.0, 2.0, 1.0), shirt);
-    part(scene, "Head", "sphere", Vec3::new(0.0, 4.65, 0.0), Vec3::splat(1.3), skin);
+    let torso_size = Vec3::new(2.0, 2.0, 1.0);
+    let torso = part(scene, "Torso", "roundbox", Vec3::new(0.0, 3.0, 0.0), torso_size, shirt);
+    detail(scene, torso, torso_size, "Belt", "roundbox", Vec3::new(0.0, -0.84, 0.0), Vec3::new(2.04, 0.28, 1.04), Vec4::new(0.1, 0.11, 0.16, 1.0));
+    let head = part(scene, "Head", "softbox", NECK + Vec3::Y * (HEAD_SIZE.y / 2.0), HEAD_SIZE, skin);
+    for (name, x) in [("Left Eye", -0.24), ("Right Eye", 0.24)] {
+        detail(scene, head, HEAD_SIZE, name, "softbox", Vec3::new(x, 0.1, -0.6), Vec3::new(0.15, 0.24, 0.06), dark);
+    }
+    detail(scene, head, HEAD_SIZE, "Mouth", "softbox", Vec3::new(0.0, -0.22, -0.6), Vec3::new(0.32, 0.07, 0.05), Vec4::new(0.45, 0.18, 0.16, 1.0));
     let mut limbs = [(0, Vec3::ZERO, 0.0); 4];
+    let limb_size = Vec3::new(0.96, 2.0, 0.96);
     for (i, (name, pivot, color)) in [
         ("Left Arm", Vec3::new(-1.5, 3.9, 0.0), skin),
         ("Right Arm", Vec3::new(1.5, 3.9, 0.0), skin),
@@ -428,11 +565,17 @@ fn add_body(scene: &mut Scene) -> Body {
     .enumerate()
     {
         let reach = if i < 2 { -0.9 } else { -1.0 };
-        let id = part(scene, name, "cube", pivot + Vec3::new(0.0, reach, 0.0), Vec3::new(1.0, 2.0, 1.0), color);
+        let id = part(scene, name, "roundbox", pivot + Vec3::new(0.0, reach, 0.0), limb_size, color);
+        if i < 2 {
+            //short sleeves
+            detail(scene, id, limb_size, "Sleeve", "roundbox", Vec3::new(0.0, 0.62, 0.0), Vec3::new(1.02, 0.78, 1.02), shirt);
+        } else {
+            detail(scene, id, limb_size, "Shoe", "roundbox", Vec3::new(0.0, -0.82, -0.06), Vec3::new(1.02, 0.4, 1.12), dark);
+        }
         limbs[i] = (id, pivot, reach);
     }
     let humanoid = scene.add(Entity { name: "Humanoid".into(), parent: Some(model), roblox: class("Humanoid"), ..Default::default() });
-    Body { model, humanoid, root_part, limbs }
+    Body { model, humanoid, root_part, head, limbs }
 }
 
 fn wrap_angle(a: f32) -> f32 {
@@ -499,8 +642,9 @@ mod tests {
         let feet = c.position.y - HEIGHT / 2.0;
         assert!((feet - 1.0).abs() < 0.2, "standing on the spawn's top, feet at {feet}");
 
-        //walk off the spawn and up the 1-stud step (Roblox walks up small steps)
-        run(&mut c, &mut scene, walk(0.0, 1.0), 0.7);
+        //walk off the spawn and up the 1-stud step (Roblox walks up small steps); speed takes
+        //a moment to build up
+        run(&mut c, &mut scene, walk(0.0, 1.0), 0.75);
         assert!(c.position.z < -8.0 && c.position.z > -12.0, "walked forward to the step: {}", c.position);
         assert!(c.position.y - HEIGHT / 2.0 > 0.8, "on top of the step: {}", c.position);
 
@@ -522,7 +666,7 @@ mod tests {
         assert!(c.position.x < 20.0 - 0.5 - RADIUS + 0.2, "went through the wall: {}", c.position);
 
         //up the ramp onto the 4-stud ledge
-        run(&mut c, &mut scene, walk(-1.0, 0.0), 2.8);
+        run(&mut c, &mut scene, walk(-1.0, 0.0), 2.9);
         assert!(c.position.x < -20.0, "got to the ledge: {}", c.position);
         assert!(c.position.y - HEIGHT / 2.0 > 3.5, "climbed the ramp: {}", c.position);
 

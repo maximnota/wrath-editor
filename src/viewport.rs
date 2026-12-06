@@ -227,6 +227,33 @@ pub fn pick(engine: &Engine, scene: &Scene, project: &Path, cache: &mut HashMap<
     }
 }
 
+/// What a drag-to-select box goes round: things you can see (or their icons) whose middle
+/// lands inside the box on screen.
+pub fn in_box(engine: &Engine, scene: &Scene, project: &Path, cache: &mut HashMap<String, (Vec3, Vec3)>, r: Rect) -> Vec<EntityId> {
+    let mut found = Vec::new();
+    for e in &scene.entities {
+        if !scene.active_in_hierarchy(e.id) {
+            continue;
+        }
+        //a part's decals and textures go with it rather than on their own
+        if e.roblox.as_ref().is_some_and(|r| matches!(r.class.as_str(), "Decal" | "Texture")) {
+            continue;
+        }
+        let world = scene.world_matrix(e.id);
+        let middle = match local_bounds(&e.shape, project, cache) {
+            Some((min, max)) => world.transform_point3((min + max) * 0.5),
+            None if has_icon(e, None) => world.w_axis.truncate(),
+            None => continue,
+        };
+        if let Some(p) = engine.world_to_screen(middle) {
+            if p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h {
+                found.push(e.id);
+            }
+        }
+    }
+    found
+}
+
 fn axis_color(i: usize) -> Vec4 {
     [theme::RED, theme::GREEN, theme::BLUE, theme::TEXT][i]
 }
@@ -505,7 +532,10 @@ fn has_icon(e: &crate::scene::Entity, selected: Option<EntityId>) -> bool {
     e.shape == Shape::None && (e.roblox.is_none() || e.light.is_some() || e.camera.is_some() || selected == Some(e.id))
 }
 
-/// Little markers for lights and cameras (and empty objects), which have nothing to see otherwise.
+/// Markers for lights and cameras (and empty objects), which have nothing to see otherwise.
+/// Lights and cameras are drawn as outlines of what they are: a bulb for a point light, a cone
+/// for a spot light, a sun with its rays for the sun, and a camera with its view; picked, a
+/// light also shows how far it reaches.
 pub fn draw_icons(ui: &mut Ui, scene: &Scene, selected: Option<EntityId>) {
     for e in &scene.entities {
         if !has_icon(e, selected) {
@@ -514,24 +544,173 @@ pub fn draw_icons(ui: &mut Ui, scene: &Scene, selected: Option<EntityId>) {
         let world = scene.world_matrix(e.id);
         let at = world.w_axis.truncate();
         let Some(p) = ui.e.world_to_screen(at) else { continue };
-        let (letter, color) = if let Some(l) = &e.light {
-            ("L", l.color.min(Vec3::ONE).extend(1.0))
-        } else if e.camera.is_some() {
-            ("C", Vec4::new(0.8, 0.85, 0.95, 1.0))
+        let picked = selected == Some(e.id);
+        let highlight = Vec4::new(1.0, 0.6, 0.15, 1.0);
+        let mut pen = Pen { ui: &mut *ui, color: Vec4::ONE };
+        if let Some(l) = &e.light {
+            //the light's own colour, brightened so a dim or dark one still shows
+            let c = l.color / l.color.max_element().max(1e-3);
+            pen.color = if picked { highlight } else { (c * 0.75 + Vec3::splat(0.25)).extend(1.0) };
+            light_outline(&mut pen, world, at, p, l, picked);
+        } else if let Some(camera) = &e.camera {
+            pen.color = if picked { highlight } else { Vec4::new(0.8, 0.85, 0.95, 1.0) };
+            camera_outline(&mut pen, world, at, camera.fov);
         } else {
-            ("+", theme::TEXT_DIM)
+            let r = Rect::new(p.x - 10.0, p.y - 10.0, 20.0, 20.0);
+            ui.rect(r, if picked { Vec4::new(1.0, 0.6, 0.15, 0.95) } else { Vec4::new(0.1, 0.1, 0.12, 0.8) });
+            ui.outline(r, theme::TEXT_DIM);
+            ui.label_centered(r, theme::TEXT, "+");
+        }
+    }
+}
+
+/// Draws outlines, each line over a dark edge so it shows on bright and dark backgrounds alike.
+struct Pen<'a, 'b> {
+    ui: &'a mut Ui<'b>,
+    color: Vec4,
+}
+
+impl Pen<'_, '_> {
+    fn flat(&mut self, a: Vec2, b: Vec2) {
+        self.ui.line(a, b, 3.5, Vec4::new(0.0, 0.0, 0.0, 0.45));
+        self.ui.line(a, b, 1.5, self.color);
+    }
+
+    /// A line in the world (left out if it goes behind the camera).
+    fn line(&mut self, a: Vec3, b: Vec3) {
+        if let (Some(a), Some(b)) = (self.ui.e.world_to_screen(a), self.ui.e.world_to_screen(b)) {
+            self.flat(a, b);
+        }
+    }
+
+    /// A circle in the world round `centre`, in the plane of `u` and `v` (each `radius` long).
+    fn circle(&mut self, centre: Vec3, u: Vec3, v: Vec3, segments: u32) {
+        let at = |i: u32| {
+            let t = i as f32 / segments as f32 * std::f32::consts::TAU;
+            centre + u * t.cos() + v * t.sin()
         };
-        let r = Rect::new(p.x - 10.0, p.y - 10.0, 20.0, 20.0);
-        let selected = selected == Some(e.id);
-        ui.rect(r, if selected { Vec4::new(1.0, 0.6, 0.15, 0.95) } else { Vec4::new(0.1, 0.1, 0.12, 0.8) });
-        ui.outline(r, color);
-        ui.label_centered(r, theme::TEXT, letter);
-        //show which way lights and cameras point
-        if e.light.as_ref().is_some_and(|l| l.kind != crate::scene::LightKind::Point) || e.camera.is_some() {
-            let tip = at + crate::sync::forward(world) * world_size(ui.e, at, 40.0);
-            if let Some(t) = ui.e.world_to_screen(tip) {
-                ui.line(p, t, 1.5, color);
+        for i in 0..segments {
+            self.line(at(i), at(i + 1));
+        }
+    }
+
+    /// An arc on the screen, from angle `from` to `to` (radians, 0 to the right, down positive).
+    fn arc(&mut self, centre: Vec2, radius: f32, from: f32, to: f32) {
+        let segments = 14;
+        let at = |i: u32| {
+            let t = from + (to - from) * i as f32 / segments as f32;
+            centre + Vec2::new(t.cos(), t.sin()) * radius
+        };
+        for i in 0..segments {
+            self.flat(at(i), at(i + 1));
+        }
+    }
+}
+
+fn light_outline(pen: &mut Pen, world: Mat4, at: Vec3, p: Vec2, light: &crate::scene::Light, picked: bool) {
+    use crate::scene::LightKind;
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let forward = crate::sync::forward(world);
+    //two directions square to the way it points, for its circles
+    let side = forward.any_orthonormal_vector();
+    let up = forward.cross(side);
+    match light.kind {
+        LightKind::Point => {
+            //a light bulb: the glass, its neck, the screw base, and rays off the top
+            let glass = p + Vec2::new(0.0, -4.0);
+            let r = 8.0;
+            let open = 0.75; //how far either side of straight down the glass opens to the neck
+            pen.arc(glass, r, FRAC_PI_2 + open, FRAC_PI_2 - open + TAU);
+            let (left, right) = (glass + Vec2::new(-(open.sin()) * r, open.cos() * r), glass + Vec2::new(open.sin() * r, open.cos() * r));
+            let base = p.y + 8.0;
+            pen.flat(left, Vec2::new(p.x - 3.5, base));
+            pen.flat(right, Vec2::new(p.x + 3.5, base));
+            for (y, half) in [(base, 3.5), (base + 3.0, 3.0), (base + 6.0, 1.5)] {
+                pen.flat(Vec2::new(p.x - half, y), Vec2::new(p.x + half, y));
+            }
+            for angle in [-90.0f32, -135.0, -45.0, 180.0, 0.0] {
+                let d = Vec2::from_angle(angle.to_radians());
+                pen.flat(glass + d * (r + 3.0), glass + d * (r + 7.0));
+            }
+            if picked {
+                //how far it reaches: a wire sphere
+                let reach = light.range.max(0.0);
+                pen.circle(at, Vec3::X * reach, Vec3::Y * reach, 48);
+                pen.circle(at, Vec3::Y * reach, Vec3::Z * reach, 48);
+                pen.circle(at, Vec3::X * reach, Vec3::Z * reach, 48);
+            }
+        }
+        LightKind::Spot => {
+            //its cone: from the light out to a ring, as long as its reach when picked
+            let length = if picked { light.range.max(0.0) } else { world_size(pen.ui.e, at, 46.0) };
+            let half = light.outer_angle.max(light.inner_angle).clamp(1.0, 89.0).to_radians();
+            let end = at + forward * length;
+            let radius = length * half.tan();
+            pen.circle(end, side * radius, up * radius, 32);
+            for i in 0..4 {
+                let t = i as f32 * FRAC_PI_2;
+                pen.line(at, end + (side * t.cos() + up * t.sin()) * radius);
+            }
+            if picked && light.inner_angle < light.outer_angle {
+                //where it's at full brightness
+                let inner = length * light.inner_angle.clamp(0.0, 89.0).to_radians().tan();
+                pen.circle(end, side * inner, up * inner, 32);
+            }
+            //a small housing at the light itself
+            let housing = world_size(pen.ui.e, at, 7.0);
+            pen.circle(at, side * housing, up * housing, 16);
+        }
+        LightKind::Directional => {
+            //a sun: a ring with rays round it...
+            let r = 7.0;
+            pen.arc(p, r, 0.0, TAU);
+            for i in 0..8 {
+                let d = Vec2::from_angle(i as f32 * PI / 4.0);
+                pen.flat(p + d * (r + 3.0), p + d * (r + 8.0));
+            }
+            //...and parallel arrows the way its light falls
+            let size = world_size(pen.ui.e, at, 60.0);
+            let spread = world_size(pen.ui.e, at, 14.0);
+            for offset in [Vec3::ZERO, side * spread, -side * spread] {
+                let start = at + offset + forward * world_size(pen.ui.e, at, 18.0);
+                let tip = start + forward * size * if offset == Vec3::ZERO { 1.0 } else { 0.7 };
+                pen.line(start, tip);
+                let barb = size * 0.18;
+                pen.line(tip, tip - forward * barb + side * barb * 0.6);
+                pen.line(tip, tip - forward * barb - side * barb * 0.6);
             }
         }
     }
+}
+
+/// A camera: a box body with a lens, and the shape of what it sees out in front.
+fn camera_outline(pen: &mut Pen, world: Mat4, at: Vec3, fov: f32) {
+    let forward = crate::sync::forward(world);
+    let right = world.transform_vector3(Vec3::X).normalize_or(Vec3::X);
+    let up = world.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+    let s = world_size(pen.ui.e, at, 10.0);
+    //the body, a box behind the lens
+    let corner = |x: f32, y: f32, z: f32| at + right * x * s + up * y * s - forward * z * s;
+    let back: Vec<Vec3> = [(-1.0, -0.7), (1.0, -0.7), (1.0, 0.7), (-1.0, 0.7)].iter().map(|&(x, y)| corner(x, y, 2.0)).collect();
+    let front: Vec<Vec3> = [(-1.0, -0.7), (1.0, -0.7), (1.0, 0.7), (-1.0, 0.7)].iter().map(|&(x, y)| corner(x, y, 0.0)).collect();
+    for i in 0..4 {
+        pen.line(back[i], back[(i + 1) % 4]);
+        pen.line(front[i], front[(i + 1) % 4]);
+        pen.line(back[i], front[i]);
+    }
+    //what it sees: a pyramid out from the lens
+    let depth = s * 3.5;
+    let half = (fov.clamp(5.0, 170.0) / 2.0).to_radians().tan() * depth;
+    let far: Vec<Vec3> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .iter()
+        .map(|&(x, y)| at + forward * depth + right * x * half * 1.6 + up * y * half)
+        .collect();
+    for i in 0..4 {
+        pen.line(at, far[i]);
+        pen.line(far[i], far[(i + 1) % 4]);
+    }
+    //a little triangle on top shows which way is up
+    let top = at + forward * depth + up * half * 1.25;
+    pen.line(far[3] * 0.5 + far[2] * 0.5 - right * half * 0.4 + up * half * 0.05, top);
+    pen.line(far[3] * 0.5 + far[2] * 0.5 + right * half * 0.4 + up * half * 0.05, top);
 }

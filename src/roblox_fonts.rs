@@ -46,6 +46,20 @@ fn candidates(family: &str, weight: u16, italic: bool) -> Vec<String> {
 }
 
 /// Roblox Studio's font folder on this computer, if Studio is installed.
+/// Copies Roblox Studio's emoji font into the project (for emoji in GUI text), if it's here.
+pub fn copy_emoji_font(project: &Path) {
+    let to = crate::emoji::font_path(project);
+    if to.exists() {
+        return;
+    }
+    if let Some(from) = studio_fonts().map(|d| d.join("TwemojiMozilla.ttf")).filter(|p| p.exists()) {
+        if let Some(dir) = to.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::copy(from, to);
+    }
+}
+
 fn studio_fonts() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let mut dirs = vec![

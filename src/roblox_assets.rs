@@ -23,6 +23,10 @@ pub struct Assets<'a> {
     pub refused: Option<String>,
     /// Images not asked for, after the key was refused.
     pub skipped: usize,
+    pub meshes: usize,
+    pub sounds: usize,
+    /// Told what's being downloaded, for the import's progress bar.
+    pub progress: Option<std::sync::Arc<crate::roblox::Progress>>,
     /// Fetching for `image_if_any`: give up early on anything that isn't an image.
     probe: bool,
 }
@@ -74,7 +78,7 @@ pub fn key_file() -> PathBuf {
 
 impl<'a> Assets<'a> {
     pub fn new(project: &'a Path) -> Self {
-        Self { project, key: api_key(), done: HashMap::new(), agent: None, downloaded: 0, need_key: 0, failed: Vec::new(), refused: None, skipped: 0, probe: false }
+        Self { project, key: api_key(), done: HashMap::new(), agent: None, downloaded: 0, need_key: 0, failed: Vec::new(), refused: None, skipped: 0, meshes: 0, sounds: 0, progress: None, probe: false }
     }
 
     /// The project path of the PNG for a content id ("rbxassetid://123", an asset URL, or
@@ -104,7 +108,118 @@ impl<'a> Assets<'a> {
         let result = self.fetch_image(content);
         self.probe = false;
         self.done.insert(content.to_string(), result.clone());
+        //scripts name sounds the same way: those are kept too
+        if result.as_ref().is_err_and(|e| e == IS_SOUND) {
+            self.sound(content);
+        }
         result.ok()
+    }
+
+    /// A mesh, as an .obj in the project scaled to a 1 x 1 x 1 box, and the mesh's real size.
+    pub fn mesh(&mut self, content: &str) -> Option<(String, glam::Vec3)> {
+        let key = format!("mesh {content}");
+        if let Some(done) = self.done.get(&key) {
+            return done.as_ref().ok().and_then(|p| Some((p.clone(), obj_size(&self.project.join(p))?)));
+        }
+        let result = self.fetch_mesh(content);
+        if let Err(e) = &result {
+            if !e.is_empty() {
+                self.failed.push(format!("{content}: {e}"));
+            }
+        }
+        self.done.insert(key, result.clone().map(|(p, _)| p));
+        result.ok()
+    }
+
+    fn fetch_mesh(&mut self, content: &str) -> Result<(String, glam::Vec3), String> {
+        let id = asset_id(content).ok_or("not a Roblox asset id")?;
+        let name = format!("Roblox/Meshes/{id}.obj");
+        if let Some(size) = obj_size(&self.project.join(&name)) {
+            return Ok((name, size));
+        }
+        self.may_download()?;
+        let bytes = self.download(id)?;
+        let mesh = crate::roblox_mesh::parse(&bytes)?;
+        let (obj, size) = mesh.to_unit_obj();
+        self.write(&name, obj.as_bytes())?;
+        self.meshes += 1;
+        Ok((name, size))
+    }
+
+    /// A sound, as the .ogg or .mp3 file Roblox has, in the project.
+    pub fn sound(&mut self, content: &str) -> Option<String> {
+        let key = format!("sound {content}");
+        if let Some(done) = self.done.get(&key) {
+            return done.as_ref().ok().cloned();
+        }
+        let result = self.fetch_sound(content);
+        if let Err(e) = &result {
+            if !e.is_empty() {
+                self.failed.push(format!("{content}: {e}"));
+            }
+        }
+        self.done.insert(key, result.clone());
+        result.ok()
+    }
+
+    fn fetch_sound(&mut self, content: &str) -> Result<String, String> {
+        if let Some(builtin) = content.strip_prefix("rbxasset://") {
+            let name = format!("Roblox/Sounds/builtin/{}", builtin.replace(['/', '\\'], "_"));
+            if self.project.join(&name).exists() {
+                return Ok(name);
+            }
+            let file = studio_content().into_iter().map(|dir| dir.join(builtin)).find(|p| p.exists())
+                .ok_or("not found in a Roblox Studio install on this computer")?;
+            let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+            self.write(&name, &bytes)?;
+            return Ok(name);
+        }
+        let id = asset_id(content).ok_or("not a Roblox asset id")?;
+        for ext in ["ogg", "mp3", "wav"] {
+            let name = format!("Roblox/Sounds/{id}.{ext}");
+            if self.project.join(&name).exists() {
+                return Ok(name);
+            }
+        }
+        self.may_download()?;
+        let bytes = self.download(id)?;
+        if !is_sound(&bytes) {
+            return Err("isn't a sound Wrath can play".into());
+        }
+        let ext = if bytes.starts_with(b"OggS") {
+            "ogg"
+        } else if bytes.starts_with(b"RIFF") {
+            "wav"
+        } else if bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
+            "mp3"
+        } else {
+            return Err("isn't a sound Wrath can play".into());
+        };
+        let name = format!("Roblox/Sounds/{id}.{ext}");
+        self.write(&name, &bytes)?;
+        self.sounds += 1;
+        Ok(name)
+    }
+
+    /// Whether asking Roblox is worth it: an empty error (counted, reported once) if not.
+    fn may_download(&mut self) -> Result<(), String> {
+        if self.key.is_none() {
+            self.need_key += 1;
+            return Err(String::new());
+        }
+        if self.refused.is_some() {
+            self.skipped += 1;
+            return Err(String::new());
+        }
+        Ok(())
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let path = self.project.join(name);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())
     }
 
     fn fetch_image(&mut self, content: &str) -> Result<String, String> {
@@ -116,7 +231,12 @@ impl<'a> Assets<'a> {
             let file = studio_content().into_iter().map(|dir| dir.join(builtin)).find(|p| p.exists())
                 .ok_or("not found in a Roblox Studio install on this computer")?;
             let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-            self.save(&name, &bytes)?;
+            if bytes.starts_with(b"DDS ") {
+                let (width, height, pixels) = crate::dds::decode(&bytes)?;
+                write_png(&self.project.join(&name), width, height, &pixels)?;
+            } else {
+                self.save(&name, &bytes)?;
+            }
             return Ok(name);
         }
         let id = asset_id(content).ok_or("not a Roblox asset id")?;
@@ -151,6 +271,10 @@ impl<'a> Assets<'a> {
     }
 
     fn download(&mut self, id: u64) -> Result<Vec<u8>, String> {
+        if let Some(p) = &self.progress {
+            let got = self.downloaded + self.meshes + self.sounds;
+            p.say(format!("Downloading asset {id} from Roblox ({got} downloaded so far)"));
+        }
         let key = self.key.clone().unwrap_or_default();
         let agent = self.agent.get_or_insert_with(|| {
             ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into()
@@ -188,13 +312,29 @@ impl<'a> Assets<'a> {
         let location = json.get("location").and_then(|l| l.as_str()).ok_or("Roblox didn't say where the file is")?.to_string();
         if self.probe {
             //the first bytes say what it is: images and decals (a little XML file) go on
-            let mut head = agent.get(&location).header("Range", "bytes=0-63").call().map_err(|e| e.to_string())?;
-            let start = head.body_mut().with_config().limit(64 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+            //(some files come gzipped: a bigger piece, of which what unzips is enough)
+            let mut head = agent.get(&location).header("Range", "bytes=0-4095").call().map_err(|e| e.to_string())?;
+            let whole = head.headers().get("content-range").and_then(|r| r.to_str().ok()).and_then(|r| r.rsplit('/').next()?.parse::<u64>().ok()).is_some_and(|n| n <= 4096);
+            let mut start = Vec::new();
+            {
+                use std::io::Read;
+                let mut reader = head.body_mut().with_config().limit(64 * 1024).reader();
+                let mut chunk = [0u8; 1024];
+                while start.len() < 64 {
+                    match reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => start.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            }
             let text = String::from_utf8_lossy(&start[..start.len().min(64)]).to_lowercase();
+            if is_sound(&start) {
+                return Err(IS_SOUND.into());
+            }
             if !(is_png(&start) || is_jpeg(&start) || text.contains("<roblox")) {
                 return Err("not an image".into());
             }
-            if start.len() < 64 {
+            if whole && start.len() < 64 {
                 return Ok(start); //that was all of it
             }
         }
@@ -226,6 +366,76 @@ impl<'a> Assets<'a> {
         let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(&pixels).map_err(|e| e.to_string())
     }
+}
+
+/// A mesh's picture laid over the part's colour, as Roblox shows it (the colour fills where the
+/// picture is see-through): a new PNG next to it, or the picture itself if it's solid.
+pub fn over_color(project: &Path, image: &str, color: glam::Vec3) -> Result<String, String> {
+    let to_byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let rgb = [to_byte(color.x), to_byte(color.y), to_byte(color.z)];
+    let stem = image.strip_suffix(".png").unwrap_or(image);
+    let name = format!("{stem}_{:02x}{:02x}{:02x}.png", rgb[0], rgb[1], rgb[2]);
+    if project.join(&name).exists() {
+        return Ok(name);
+    }
+    let file = std::fs::File::open(project.join(image)).map_err(|e| e.to_string())?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut buffer = vec![0; reader.output_buffer_size().ok_or("image too big")?];
+    let info = reader.next_frame(&mut buffer).map_err(|e| e.to_string())?;
+    let channels = info.color_type.samples();
+    if channels != 2 && channels != 4 {
+        return Ok(image.to_string());
+    }
+    let pixels = &buffer[..info.buffer_size()];
+    if pixels.chunks_exact(channels).all(|p| p[channels - 1] == 255) {
+        return Ok(image.to_string());
+    }
+    let mut out = Vec::with_capacity(pixels.len() / channels * 3);
+    for p in pixels.chunks_exact(channels) {
+        let a = p[channels - 1] as u32;
+        let source = if channels == 2 { [p[0]; 3] } else { [p[0], p[1], p[2]] };
+        for k in 0..3 {
+            out.push(((source[k] as u32 * a + rgb[k] as u32 * (255 - a) + 127) / 255) as u8);
+        }
+    }
+    let file = std::fs::File::create(project.join(&name)).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), info.width, info.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&out).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+/// The real size a mesh .obj written by `mesh` records on its first line.
+fn obj_size(path: &Path) -> Option<glam::Vec3> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    let numbers: Vec<f32> = line.trim().strip_prefix("# from a Roblox mesh, size ")?.split(' ').filter_map(|n| n.parse().ok()).collect();
+    (numbers.len() == 3).then(|| glam::Vec3::new(numbers[0], numbers[1], numbers[2]))
+}
+
+fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())
+}
+
+/// What `fetch_image` says, probing, of a sound.
+const IS_SOUND: &str = "a sound";
+
+fn is_sound(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS") || bytes.starts_with(b"ID3") || bytes.starts_with(b"RIFF") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
 }
 
 fn is_png(bytes: &[u8]) -> bool {

@@ -37,6 +37,12 @@ pub fn look(material: &str) -> Option<Look> {
         "CorrodedMetal" => (8.0, 2.5),
         "Foil" => (4.0, 2.5),
         "Ice" => (8.0, 1.0),
+        //these have only a photo texture (see `photo`), no made-up one
+        "Rock" => (8.0, 3.0),
+        "Pavement" => (8.0, 2.0),
+        "CrackedLava" => (8.0, 3.0),
+        "Snow" => (8.0, 1.0),
+        "LeafyGrass" => (6.0, 2.5),
         _ => return None,
     };
     Some(Look { tile, bump })
@@ -85,10 +91,19 @@ pub fn write(project: &Path, material: &str) -> Result<(), String> {
     if color_path.exists() && normal_path.exists() {
         return Ok(());
     }
-    let (shade, height) = generate(material);
     if let Some(dir) = color_path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    if let Some((color, normal)) = photo(material) {
+        let (w, h, grey) = grey_detail(color)?;
+        save_png_sized(&color_path, &grey, w, h)?;
+        let (w, h, normal) = decode_rgba(normal)?;
+        return save_png_sized(&normal_path, &normal, w, h);
+    }
+    if matches!(material, "Rock" | "Pavement" | "CrackedLava" | "Snow" | "LeafyGrass") {
+        return Ok(()); //photo-only materials, in a build without the photos
+    }
+    let (shade, height) = generate(material);
     let grey: Vec<u8> = shade.iter().flat_map(|&v| {
         let v = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         [v, v, v, 255]
@@ -98,9 +113,83 @@ pub fn write(project: &Path, material: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Real photo textures (CC0, from ambientCG; see assets/materials/LICENSE.txt) for the materials
+/// that have one: the colour picture and its normal map, as PNG bytes.
+#[cfg(feature = "roblox-import")]
+fn photo(material: &str) -> Option<(&'static [u8], &'static [u8])> {
+    macro_rules! pair {
+        ($name:literal) => {
+            (
+                include_bytes!(concat!("../assets/materials/", $name, "_color.png")).as_slice(),
+                include_bytes!(concat!("../assets/materials/", $name, "_normal.png")).as_slice(),
+            )
+        };
+    }
+    Some(match material {
+        "Wood" => pair!("WoodFloor064"),
+        "WoodPlanks" => pair!("Planks040"),
+        "Brick" => pair!("Bricks105"),
+        "Concrete" => pair!("Concrete034"),
+        "Grass" | "LeafyGrass" => pair!("Grass004"),
+        "Sand" => pair!("Ground054"),
+        "Snow" => pair!("Snow014"),
+        "Marble" => pair!("Marble012"),
+        "Slate" | "Rock" => pair!("Rock063"),
+        "Metal" => pair!("Metal063"),
+        "Fabric" => pair!("Fabric086"),
+        "Pavement" => pair!("Asphalt033"),
+        "CrackedLava" => pair!("Lava004"),
+        "Foil" => pair!("Foil002"),
+        _ => return None,
+    })
+}
+
+#[cfg(not(feature = "roblox-import"))]
+fn photo(_material: &str) -> Option<(&'static [u8], &'static [u8])> {
+    None
+}
+
+/// A PNG as RGBA bytes: (width, height, pixels).
+fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut buffer = vec![0; reader.output_buffer_size().ok_or("image too big")?];
+    let info = reader.next_frame(&mut buffer).map_err(|e| e.to_string())?;
+    let pixels = &buffer[..info.buffer_size()];
+    let channels = info.color_type.samples();
+    let rgba = pixels.chunks_exact(channels).flat_map(|p| match channels {
+        1 => [p[0], p[0], p[0], 255],
+        2 => [p[0], p[0], p[0], p[1]],
+        3 => [p[0], p[1], p[2], 255],
+        _ => [p[0], p[1], p[2], p[3]],
+    }).collect();
+    Ok((info.width, info.height, rgba))
+}
+
+/// A photo turned into a grey detail texture for the part's colour to tint, as Roblox does:
+/// bright on average, with its light and dark kept but evened out a little.
+fn grey_detail(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h, rgba) = decode_rgba(bytes)?;
+    let light: Vec<f32> = rgba.chunks_exact(4).map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0).collect();
+    let n = light.len().max(1) as f32;
+    let mean = light.iter().sum::<f32>() / n;
+    let spread = (light.iter().map(|l| (l - mean) * (l - mean)).sum::<f32>() / n).sqrt().max(1e-3);
+    let gain = (0.14 / spread).min(1.5);
+    let grey = light.iter().flat_map(|l| {
+        let v = ((0.8 + (l - mean) * gain).clamp(0.0, 1.0) * 255.0).round() as u8;
+        [v, v, v, 255]
+    }).collect();
+    Ok((w, h, grey))
+}
+
 fn save_png(path: &Path, rgba: &[u8]) -> Result<(), String> {
+    save_png_sized(path, rgba, SIZE as u32, SIZE as u32)
+}
+
+fn save_png_sized(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), SIZE as u32, SIZE as u32);
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;

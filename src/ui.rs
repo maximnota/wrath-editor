@@ -125,6 +125,11 @@ impl<'a> Ui<'a> {
         Ui { e, s, font, mouse, blocked }
     }
 
+    /// Nothing takes the mouse this frame (something is drawn over the whole editor).
+    pub fn block(&mut self) {
+        self.blocked = true;
+    }
+
     // ---- input ----
 
     pub fn hover(&self, r: Rect) -> bool {
@@ -360,7 +365,9 @@ impl<'a> Ui<'a> {
             let pasted = self.e.clipboard_text();
             typed.push_str(pasted.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""));
         }
-        if self.modifier() && self.e.key_pressed(Key::C) {
+        //copy and cut take the whole text (fields select all of it when you click in)
+        let cut = self.modifier() && self.e.key_pressed(Key::X);
+        if self.modifier() && (self.e.key_pressed(Key::C) || cut) {
             let buffer = self.s.editing.as_ref().map(|e| e.buffer.clone()).unwrap_or_default();
             self.e.set_clipboard_text(&buffer);
         }
@@ -373,7 +380,10 @@ impl<'a> Ui<'a> {
         if select_all_key {
             editing.select_all = true;
         }
-        if editing.select_all && (!typed.is_empty() || back || delete) {
+        if cut {
+            editing.select_all = true;
+        }
+        if editing.select_all && (!typed.is_empty() || back || delete || cut) {
             chars.clear();
             editing.cursor = 0;
             editing.select_all = false;

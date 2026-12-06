@@ -297,6 +297,15 @@ pub struct Settings {
     pub brightness: f32,
     pub tint: Vec3,
     pub vignette: f32,
+    /// Light streaming from the sun past what's in front of it (Roblox's SunRaysEffect), 0 = none.
+    pub sun_rays: f32,
+    pub sun_rays_spread: f32,
+    /// Blurring what's out of focus (Roblox's DepthOfFieldEffect).
+    pub depth_of_field: bool,
+    pub focus_distance: f32,
+    pub in_focus_radius: f32,
+    pub far_blur: f32,
+    pub near_blur: f32,
 
     /// The 3D view's resolution as a fraction of the screen's pixels (0.25-1): lower is faster
     /// but blurrier. High-DPI (Retina) screens have pixels to spare, so 0.75 there looks nearly the same.
@@ -362,6 +371,13 @@ impl Default for Settings {
             brightness: 0.0,
             tint: Vec3::ONE,
             vignette: 0.0,
+            sun_rays: 0.0,
+            sun_rays_spread: 0.5,
+            depth_of_field: false,
+            focus_distance: 50.0,
+            in_focus_radius: 25.0,
+            far_blur: 0.5,
+            near_blur: 0.0,
             resolution_scale: 1.0,
         }
     }
@@ -389,6 +405,46 @@ pub struct Scene {
     pub settings: Settings,
     pub entities: Vec<Entity>,
     pub next_id: EntityId,
+    /// Changes whenever the scene may have (see `touch`), so work that only depends on the
+    /// scene (like copying it to the renderer) can be skipped on frames where nothing changed.
+    #[serde(skip)]
+    pub revision: Revision,
+}
+
+/// A number no other scene state has had: a new one is taken from a counter shared by every
+/// scene, so a scene put back by undo never looks like the one it replaced. It never makes two
+/// scenes unequal.
+#[derive(Clone, Copy, Debug)]
+pub struct Revision(pub u64);
+
+impl Default for Revision {
+    /// A fresh number, so two scenes made or loaded separately never share one.
+    fn default() -> Self {
+        Revision(REVISIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl PartialEq for Revision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+static REVISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Undoing one step: what to put back for each entity that changed (None: it didn't exist),
+/// and the settings and id counter from before. Only what changed is kept, not the whole scene.
+#[derive(Clone, Debug, Default)]
+pub struct Change {
+    pub entities: Vec<(EntityId, Option<Entity>)>,
+    pub settings: Option<Settings>,
+    pub next_id: EntityId,
+}
+
+impl Change {
+    pub fn is_empty(&self) -> bool {
+        self.entities.is_empty() && self.settings.is_none()
+    }
 }
 
 impl Scene {
@@ -437,6 +493,7 @@ impl Scene {
 
     /// Adds an entity with a fresh id and returns that id.
     pub fn add(&mut self, mut entity: Entity) -> EntityId {
+        self.touch();
         self.next_id += 1;
         entity.id = self.next_id;
         self.entities.push(entity);
@@ -457,21 +514,80 @@ impl Scene {
     }
 
     pub fn get_mut(&mut self, id: EntityId) -> Option<&mut Entity> {
+        self.touch();
         self.position(id).map(|i| &mut self.entities[i])
+    }
+
+    /// `get_mut` without counting as a change: for code that may not change anything (an
+    /// inspector drawing its fields) and calls `touch` itself if it did.
+    pub fn get_mut_quietly(&mut self, id: EntityId) -> Option<&mut Entity> {
+        self.position(id).map(|i| &mut self.entities[i])
+    }
+
+    /// Notes that the scene changed (or may have).
+    pub fn touch(&mut self) {
+        self.revision = Revision(REVISIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// All the entities, to change: counts as a change.
+    pub fn entities_mut(&mut self) -> &mut Vec<Entity> {
+        self.touch();
+        &mut self.entities
+    }
+
+    /// What it takes to turn `self` back into `before`: only the entities that differ.
+    pub fn diff_back_to(&self, before: &Scene) -> Change {
+        let mut change = Change { next_id: before.next_id, ..Default::default() };
+        for e in &before.entities {
+            if self.get(e.id) != Some(e) {
+                change.entities.push((e.id, Some(e.clone())));
+            }
+        }
+        for e in &self.entities {
+            if before.get(e.id).is_none() {
+                change.entities.push((e.id, None));
+            }
+        }
+        if self.settings != before.settings {
+            change.settings = Some(before.settings.clone());
+        }
+        change
+    }
+
+    /// Applies a `Change` and returns the one that undoes it.
+    pub fn apply_change(&mut self, change: Change) -> Change {
+        self.touch();
+        let mut back = Change { next_id: self.next_id, ..Default::default() };
+        for (id, state) in change.entities {
+            let now = self.position(id);
+            back.entities.push((id, now.map(|i| self.entities[i].clone())));
+            match (now, state) {
+                (Some(i), Some(e)) => self.entities[i] = e,
+                (Some(i), None) => {
+                    self.entities.remove(i);
+                }
+                (None, Some(e)) => {
+                    //back where its id puts it (entities are kept in id order)
+                    let at = self.entities.partition_point(|x| x.id < id);
+                    self.entities.insert(at, e);
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some(settings) = change.settings {
+            back.settings = Some(std::mem::replace(&mut self.settings, settings));
+        }
+        self.next_id = change.next_id;
+        back
     }
 
     pub fn children(&self, id: Option<EntityId>) -> impl Iterator<Item = &Entity> {
         self.entities.iter().filter(move |e| e.parent == id)
     }
 
-    /// Every entity's world matrix and whether it's active, worked out in one go (each parent
-    /// once) rather than walking up the hierarchy for every entity. Same order as `entities`.
-    pub fn resolve(&self) -> Resolved {
-        self.resolve_where(|_| true)
-    }
-
-    /// `resolve`, but only for the entities `wanted` picks (and their parents): the others are
-    /// left at the identity and inactive.
+    /// Every wanted entity's world matrix and whether it's active (and their parents'), worked
+    /// out in one go, each parent once, rather than walking up the hierarchy for every entity.
+    /// Same order as `entities`; the ones not wanted are left at the identity and inactive.
     pub fn resolve_where(&self, wanted: impl Fn(&Entity) -> bool) -> Resolved {
         let n = self.entities.len();
         let mut world: Vec<Option<(Mat4, bool)>> = vec![None; n];
@@ -552,6 +668,7 @@ impl Scene {
     /// Removes an entity and everything under it.
     pub fn remove(&mut self, id: EntityId) {
         let doomed: std::collections::HashSet<EntityId> = self.entities.iter().filter(|e| self.is_descendant(e.id, id)).map(|e| e.id).collect();
+        self.touch();
         self.entities.retain(|e| !doomed.contains(&e.id));
     }
 

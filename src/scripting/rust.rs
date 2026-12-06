@@ -32,6 +32,11 @@ pub struct Api {
     instantiate: extern "C" fn(u64) -> u64,
     destroy: extern "C" fn(u64),
     overlaps: extern "C" fn(u64, u64) -> bool,
+    play_sound: extern "C" fn(*const u8, usize, f32),
+    save_text: extern "C" fn(*const u8, usize, *const u8, usize) -> bool,
+    save_number: extern "C" fn(*const u8, usize, f64) -> bool,
+    load: extern "C" fn(*const u8, usize, *mut u8, usize) -> usize,
+    mouse_world: extern "C" fn(*mut f32),
 }
 
 /// Safety for all of these: the script library passes pointers to its own live buffers.
@@ -114,6 +119,51 @@ extern "C" fn api_overlaps(a: u64, b: u64) -> bool {
     super::overlaps(a, b)
 }
 
+extern "C" fn api_mouse_world(out: *mut f32) {
+    let p = super::mouse_world();
+    unsafe { std::ptr::copy_nonoverlapping(p.to_array().as_ptr(), out, 3) };
+}
+
+extern "C" fn api_play_sound(path: *const u8, len: usize, volume: f32) {
+    super::play_sound(unsafe { text(path, len) }, volume);
+}
+
+fn saved(key: &str, value: serde_json::Value) -> bool {
+    match super::save(key, value) {
+        Ok(()) => true,
+        Err(e) => {
+            super::log(Level::Error, e);
+            false
+        }
+    }
+}
+
+extern "C" fn api_save_text(key: *const u8, len: usize, value: *const u8, value_len: usize) -> bool {
+    let key = unsafe { text(key, len) };
+    if value.is_null() {
+        return saved(key, serde_json::Value::Null);
+    }
+    saved(key, unsafe { text(value, value_len) }.into())
+}
+
+extern "C" fn api_save_number(key: *const u8, len: usize, value: f64) -> bool {
+    saved(unsafe { text(key, len) }, serde_json::Number::from_f64(value).map_or(serde_json::Value::Null, serde_json::Value::Number))
+}
+
+/// Writes the value as text (a number as its digits) and gives its length, which may be more
+/// than `capacity` (then ask again with room for it); usize::MAX if nothing was saved.
+extern "C" fn api_load(key: *const u8, len: usize, out: *mut u8, capacity: usize) -> usize {
+    let value = match super::load(unsafe { text(key, len) }) {
+        Some(serde_json::Value::String(t)) => t,
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        _ => return usize::MAX,
+    };
+    let n = value.len().min(capacity);
+    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), out, n) };
+    value.len()
+}
+
 type ScriptFn = unsafe extern "C" fn(*const Api) -> bool;
 
 pub struct RustScripts {
@@ -170,6 +220,11 @@ impl RustScripts {
             instantiate: api_instantiate,
             destroy: api_destroy,
             overlaps: api_overlaps,
+            play_sound: api_play_sound,
+            save_text: api_save_text,
+            save_number: api_save_number,
+            load: api_load,
+            mouse_world: api_mouse_world,
         };
         // Safety: `f` comes from the loaded library, which is still open.
         if unsafe { f(&api) } { Ok(()) } else { Err(format!("{script} stopped after an error")) }

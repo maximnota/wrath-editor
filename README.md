@@ -50,6 +50,9 @@ The API is the same in all three languages:
 - Objects: position, rotation, scale, colour, active and name.
 - Colours are 0–255, or a hex code: `obj.color = "#ff8000"`, `wrath.rgb(255, 128, 0)` / `wrath.hex("#ff8000")`; in Rust, `Color::rgb(255, 128, 0)` / `Color::hex("#ff8000")`. In Luau, read a colour back as `c.r`, `c.g`, `c.b` and `c.a`.
 - Functions: `find`, `spawn`, `instantiate`, `destroy`, `overlaps`, `key_held`/`key_pressed`, the mouse functions, `time` and `log`.
+- `mouse_world()`: the point of the game world under the mouse, on the z = 0 plane, so a 2D game can tell what was clicked.
+- Sound: `play_sound("sounds/jump.wav", volume)` plays a file of the project once (volume 0–1, default 1); many can play at once.
+- Saving: `save(key, value)` keeps a number, text or true/false between runs of the game, and `load(key, default)` reads it back. They're kept in `~/.wrath/saves/<project name>.json`, so an exported game keeps them too (except on the web). In Rust: `save`/`save_number`, `load`/`load_number` and `forget`.
 
 ## Exporting
 

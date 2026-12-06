@@ -10,13 +10,15 @@ default = ["python", "roblox-import"]
 #build with --no-default-features to leave it out
 python = ["dep:pyo3"]
 #File → Import Roblox Place; exported games leave it out
-roblox-import = ["dep:rbx_binary", "dep:rbx_xml", "dep:rbx_dom_weak", "dep:rbx_reflection", "dep:rbx_reflection_database", "dep:ureq", "dep:zune-jpeg"]
+roblox-import = ["dep:rbx_binary", "dep:rbx_xml", "dep:rbx_dom_weak", "dep:rbx_reflection", "dep:rbx_reflection_database", "dep:ureq", "dep:zune-jpeg", "dep:draco-core"]
 
 [dependencies]
 wrath-game-engine = { git = "https://github.com/maximnota/wrath-game-engine" }
 glam = { version = "0.34.3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+fontdue = "0.9.5"
+ttf-parser = "0.25"
 mlua = { version = "0.12", features = ["luau"] }
 libloading = "0.8"
 pyo3 = { version = "0.30", features = ["auto-initialize"], optional = true }
@@ -30,6 +32,7 @@ png = "0.18"
 #downloading a Roblox place's images (decals) at import
 ureq = { version = "3", optional = true }
 zune-jpeg = { version = "0.4", optional = true }
+draco-core = { version = "2.5", default-features = false, features = ["decoder"], optional = true }
 
 #exported games: as small and fast as it gets (slow to compile, so the editor's own builds don't use it)
 [profile.player]

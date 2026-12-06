@@ -289,7 +289,7 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         let active = ed.scene.active_in_hierarchy(e.id);
         let kind = if e.light.is_some() { "  [light]" } else if e.camera.is_some() { "  [camera]" } else if e.script.is_some() { "  [script]" } else { "" };
         let label = format!("{}{kind}", e.name);
-        let selected = ed.selected == Some(e.id);
+        let selected = ed.is_selected(e.id);
         let indent = *depth as f32 * 14.0;
         //the fold arrow, for rows with children
         let arrow = Rect::new(row.x + indent - 10.0, row.y, 16.0, ROW);
@@ -303,12 +303,13 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         }
         let Some(e) = ed.scene.get(*entity_id) else { continue };
         if !toggled && ui.selectable(id(("row", e.id)), row, &label, selected, indent) {
-            ed.selected = Some(e.id);
+            let (id, shift) = (e.id, ui.shift());
+            ed.click_select(Some(id), shift);
         }
         if has_children {
             let c = Vec2::new(arrow.x + 7.0, arrow.y + ROW / 2.0);
             let color = if ui.hover(arrow) { theme::TEXT } else { theme::TEXT_DIM };
-            if ed.collapsed.contains(&e.id) {
+            if ed.collapsed.contains(entity_id) {
                 ui.line(c + Vec2::new(-2.0, -4.0), c + Vec2::new(2.0, 0.0), 1.5, color);
                 ui.line(c + Vec2::new(2.0, 0.0), c + Vec2::new(-2.0, 4.0), 1.5, color);
             } else {
@@ -316,19 +317,22 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
                 ui.line(c + Vec2::new(0.0, 2.0), c + Vec2::new(4.0, -2.0), 1.5, color);
             }
         }
-        let e = ed.scene.get(*entity_id).unwrap();
         if !active {
             ui.rect(row, theme::PANEL.with_w(0.45));
         }
         if ui.hover(row) {
-            hovered_row = Some(e.id);
+            hovered_row = Some(*entity_id);
         }
         if ui.right_clicked(row) {
-            ed.selected = Some(e.id);
-            ui.open_menu(id("row-menu"), Rect::new(ui.mouse.x, ui.mouse.y, 0.0, 0.0), ["Duplicate", "Delete", "Add Child", "Unparent"].map(String::from).to_vec(), 140.0);
+            //right-clicking something already selected keeps the whole selection for the menu
+            if !ed.is_selected(*entity_id) {
+                let id = *entity_id;
+                ed.click_select(Some(id), false);
+            }
+            ui.open_menu(id("row-menu"), Rect::new(ui.mouse.x, ui.mouse.y, 0.0, 0.0), ["Copy", "Cut", "Paste", "Paste Into", "Duplicate", "Delete", "Add Child", "Unparent"].map(String::from).to_vec(), 140.0);
         }
         if ui.pressed(row) && !toggled {
-            ed.hierarchy_drag = Some((e.id, ui.mouse, false));
+            ed.hierarchy_drag = Some((*entity_id, ui.mouse, false));
         }
     }
     let content = (tree.len() + 2) as f32 * ROW + 8.0;
@@ -336,9 +340,23 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
 
     if let Some(i) = ui.menu_result(id("row-menu")) {
         match i {
-            0 => ed.duplicate_selected(),
-            1 => ed.delete_selected(),
-            2 => {
+            0 | 1 => {
+                if let Some(text) = ed.copy_selected() {
+                    ui.e.set_clipboard_text(&text);
+                    if i == 1 {
+                        ed.delete_selected();
+                    }
+                }
+            }
+            2 | 3 => {
+                let text = ui.e.clipboard_text();
+                if let Err(e) = ed.paste(&text, i == 3) {
+                    ed.log(Level::Warning, e);
+                }
+            }
+            4 => ed.duplicate_selected(),
+            5 => ed.delete_selected(),
+            6 => {
                 if let Some(parent) = ed.selected {
                     let child = ed.scene.add(Entity { name: "Child".into(), parent: Some(parent), ..Default::default() });
                     ed.selected = Some(child);
@@ -667,6 +685,23 @@ fn lighting_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
         }
     }
 
+    if three_d {
+        rows.section(ui, "Sun rays");
+        slider(ui, rows, "Intensity", "Light streaming from the sun past what's in front of it, 0 = none", &mut s.sun_rays, 0.0, 2.0);
+        if s.sun_rays > 0.0 {
+            slider(ui, rows, "Spread", "How far across the screen the rays reach", &mut s.sun_rays_spread, 0.0, 1.0);
+        }
+
+        rows.section(ui, "Depth of field");
+        check(ui, rows, "Depth of field", "Blurs what's out of focus, as a camera lens does", &mut s.depth_of_field);
+        if s.depth_of_field {
+            slider(ui, rows, "Focus distance", "How far away things are sharpest", &mut s.focus_distance, 0.0, 500.0);
+            slider(ui, rows, "In focus", "How far either side of that stays sharp", &mut s.in_focus_radius, 0.0, 200.0);
+            slider(ui, rows, "Far blur", "How blurred what's further is", &mut s.far_blur, 0.0, 1.0);
+            slider(ui, rows, "Near blur", "How blurred what's nearer is", &mut s.near_blur, 0.0, 1.0);
+        }
+    }
+
     rows.section(ui, "Performance");
     slider(ui, rows, "Resolution", "How many of the screen's pixels the 3D view is drawn with (1 = all). Lower is faster but softer; on a Retina screen 0.75 looks nearly the same", &mut s.resolution_scale, 0.25, 1.0);
 
@@ -686,13 +721,31 @@ fn lighting_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
 }
 
 fn entity_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows, selected: u64) {
+    //drawing the fields hands out the entity to change every frame; it only counts as a change
+    //to the scene (for undo and the renderer) when something really did
+    let before = ed.scene.get(selected).cloned();
+    entity_fields(ed, ui, rows, selected);
+    if ed.scene.get(selected).cloned() != before {
+        ed.scene.touch();
+    }
+}
+
+fn entity_fields(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows, selected: u64) {
     let mode = ed.mode();
     let models = ed.files_with(&["obj"]);
     let textures = ed.files_with(&["png"]);
     let scripts = ed.files_with(&["py", "luau", "lua", "rs"]);
     let mut new_script: Option<Language> = None;
     let mut open_script: Option<String> = None;
-    let Some(e) = ed.scene.get_mut(selected) else { return };
+    let ed_project = ed.project.clone();
+    //with several things selected, the first is shown; Roblox property changes go to all of them
+    let others = ed.also_selected.clone();
+    let before = ed.scene.get(selected).and_then(|e| e.roblox.clone()).map(|r| (r, ed.scene.get(selected).map(|e| e.cast_shadows)));
+    if !others.is_empty() {
+        let r = rows.full(18.0);
+        ui.label(r, theme::ACCENT, &format!("{} selected: showing the first", others.len() + 1));
+    }
+    let Some(e) = ed.scene.get_mut_quietly(selected) else { return };
 
     // name and active
     let r = rows.full(ROW);
@@ -778,6 +831,11 @@ fn entity_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows, selected: u64
         let (l, f) = rows.row();
         row_label(ui, l, "Shadows");
         ui.checkbox(id("cast"), f, &mut e.cast_shadows);
+    }
+
+    // Roblox's own properties, for things that came from a Roblox place
+    if e.roblox.is_some() {
+        roblox_properties(ui, rows, e, selected, &ed_project);
     }
 
     // light
@@ -918,10 +976,17 @@ fn entity_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows, selected: u64
         }
     }
 
+    let after = e.roblox.clone().map(|r| (r, Some(e.cast_shadows)));
+    if let (Some(before), Some(after)) = (before, after) {
+        if before != after && !others.is_empty() {
+            copy_roblox_changes(&mut ed.scene, &before, &after, &others, &ed_project);
+        }
+    }
+    let Some(e) = ed.scene.get_mut_quietly(selected) else { return };
     let name = e.name.clone();
     if let Some(language) = new_script {
         if let Some(path) = ed.new_script(language, &name) {
-            if let Some(e) = ed.scene.get_mut(selected) {
+            if let Some(e) = ed.scene.get_mut_quietly(selected) {
                 e.script = Some(path.clone());
             }
             ed.open_file(&path);
@@ -929,6 +994,215 @@ fn entity_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows, selected: u64
     }
     if let Some(path) = open_script {
         ed.open_file(&path);
+    }
+}
+
+/// Roblox's materials, for the Material dropdown.
+const ROBLOX_MATERIALS: [&str; 30] = [
+    "Plastic", "SmoothPlastic", "Neon", "Wood", "WoodPlanks", "Marble", "Slate", "Concrete", "Granite", "Brick", "Pebble", "Cobblestone", "Rock", "Sandstone", "Basalt",
+    "CrackedLava", "Limestone", "Pavement", "CorrodedMetal", "DiamondPlate", "Foil", "Metal", "Grass", "LeafyGrass", "Sand", "Fabric", "Snow", "Mud", "Ice", "Glass",
+];
+
+/// Parts' Roblox properties: Transparency, Anchored, CanCollide, Material and the like, then
+/// the instance's other kept properties and its attributes.
+fn roblox_properties(ui: &mut Ui, rows: &mut Rows, e: &mut Entity, selected: u64, project: &std::path::Path) {
+    let Some(r) = e.roblox.as_ref() else { return };
+    let class = r.class.clone();
+    let is_part = r.size.is_some();
+    rows.section(ui, &format!("Roblox  [{class}]"));
+    if is_part {
+        //Transparency also changes how the part is drawn, as a script setting it does
+        let mut t = r.transparency;
+        let (l, f) = rows.row();
+        row_label(ui, l, "Transparency");
+        if ui.slider(id(("rbx-transparency", selected)), f, &mut t, 0.0, 1.0) {
+            set_transparency(e, t);
+        }
+        ui.tooltip(f, "0 is solid, 1 is invisible");
+        let r = e.roblox.as_mut().unwrap();
+        let reflectance = r.props.get("Reflectance").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let mut value = reflectance;
+        let (l, f) = rows.row();
+        row_label(ui, l, "Reflectance");
+        if ui.slider(id(("rbx-reflectance", selected)), f, &mut value, 0.0, 1.0) {
+            r.props.insert("Reflectance".into(), serde_json::json!(value));
+        }
+        let (l, f) = rows.row();
+        row_label(ui, l, "Material");
+        let options: Vec<String> = ROBLOX_MATERIALS.iter().map(|m| m.to_string()).collect();
+        let current = if r.material.is_empty() { "Plastic".to_string() } else { r.material.clone() };
+        if let Some(i) = ui.dropdown(id(("rbx-material", selected)), f, &current, &options) {
+            let material = ROBLOX_MATERIALS[i].to_string();
+            set_material(e, &material, project);
+        }
+        let r = e.roblox.as_mut().unwrap();
+        if let Some(mut size) = r.size {
+            let (l, f) = rows.row();
+            row_label(ui, l, "Size");
+            if ui.vec3(id(("rbx-size", selected)), f, &mut size, 0.05) {
+                //the part's scale follows its size, as in Roblox
+                let old = r.size.unwrap_or(Vec3::ONE).max(Vec3::splat(0.001));
+                let ratio = size.max(Vec3::splat(0.05)) / old;
+                r.size = Some(size.max(Vec3::splat(0.05)));
+                e.transform.scale *= ratio;
+            }
+        }
+        let r = e.roblox.as_mut().unwrap();
+        for (label, value, tip) in [
+            ("Anchored", &mut r.anchored, "Stays where it is instead of falling"),
+            ("CanCollide", &mut r.can_collide, "Other things bump into it"),
+            ("CanTouch", &mut r.can_touch, "Fires Touched when something touches it"),
+        ] {
+            let (l, f) = rows.row();
+            row_label(ui, l, label);
+            ui.checkbox(id(("rbx", label, selected)), f, value);
+            ui.tooltip(f, tip);
+        }
+        for (label, default, tip) in [
+            ("CanQuery", true, "Raycasts and spatial queries find it"),
+            ("Massless", false, "Adds no weight to what it's welded to"),
+            ("Locked", false, "Can't be clicked in Roblox Studio"),
+        ] {
+            let mut value = r.props.get(label).and_then(|v| v.as_bool()).unwrap_or(default);
+            let (l, f) = rows.row();
+            row_label(ui, l, label);
+            if ui.checkbox(id(("rbx", label, selected)), f, &mut value) {
+                r.props.insert(label.into(), serde_json::json!(value));
+            }
+            ui.tooltip(f, tip);
+        }
+    }
+    let r = e.roblox.as_mut().unwrap();
+    if !r.tags.is_empty() || is_part {
+        let mut tags = r.tags.join(", ");
+        let (l, f) = rows.row();
+        row_label(ui, l, "Tags");
+        if ui.text_field(id(("rbx-tags", selected)), f, &mut tags) {
+            r.tags = tags.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+        }
+        ui.tooltip(f, "CollectionService tags, separated by commas");
+    }
+    //the rest: the instance's own kept properties, then its attributes
+    let skip = ["Reflectance", "CanQuery", "Massless", "Locked"];
+    let props: Vec<String> = r.props.keys().filter(|k| !skip.contains(&k.as_str())).cloned().collect();
+    if !props.is_empty() {
+        rows.section(ui, "Properties");
+        for key in props {
+            let r = e.roblox.as_mut().unwrap();
+            if let Some(value) = r.props.get_mut(&key) {
+                json_row(ui, rows, ("prop", key.as_str(), selected), &key, value);
+            }
+        }
+    }
+    let r = e.roblox.as_mut().unwrap();
+    let attributes: Vec<String> = r.attributes.keys().cloned().collect();
+    if !attributes.is_empty() {
+        rows.section(ui, "Attributes");
+        for key in attributes {
+            let r = e.roblox.as_mut().unwrap();
+            if let Some(value) = r.attributes.get_mut(&key) {
+                json_row(ui, rows, ("attr", key.as_str(), selected), &key, value);
+            }
+        }
+    }
+}
+
+/// One stored Roblox value: numbers, true/false and text can be changed; others are shown.
+fn json_row(ui: &mut Ui, rows: &mut Rows, key: (&str, &str, u64), label: &str, value: &mut serde_json::Value) {
+    let (l, f) = rows.row();
+    row_label(ui, l, label);
+    ui.tooltip(l, label);
+    match value {
+        serde_json::Value::Bool(b) => {
+            ui.checkbox(id(key), f, b);
+        }
+        serde_json::Value::Number(n) => {
+            let mut v = n.as_f64().unwrap_or(0.0) as f32;
+            if ui.number(id(key), f, &mut v, 0.05, None) {
+                *value = serde_json::json!(v);
+            }
+        }
+        serde_json::Value::String(s) => {
+            ui.text_field(id(key), f, s);
+        }
+        other => {
+            let t = other.get("t").and_then(|t| t.as_str()).unwrap_or("value").to_string();
+            let v = other.get("v").map(|v| v.to_string()).unwrap_or_default();
+            let shown: String = format!("{t} {v}").chars().take(60).collect();
+            ui.label(f, theme::TEXT_DIM, &shown);
+        }
+    }
+}
+
+fn set_transparency(e: &mut Entity, t: f32) {
+    let t = t.clamp(0.0, 1.0);
+    if let Some(r) = &mut e.roblox {
+        r.transparency = t;
+    }
+    //as at import: see-through parts are blended, nearly invisible ones hidden
+    e.color.w = if t >= 0.95 { 0.0 } else { 1.0 - t };
+}
+
+fn set_material(e: &mut Entity, material: &str, project: &std::path::Path) {
+    if let Some(r) = &mut e.roblox {
+        r.material = material.to_string();
+    }
+    #[cfg(feature = "roblox-import")]
+    let _ = crate::roblox_materials::write(project, material);
+    //a mesh's own picture stays: materials only change plain parts' textures
+    let keep = e.texture.clone().filter(|t| !t.contains("Materials"));
+    crate::roblox_materials::apply(e, material, project);
+    if keep.is_some() {
+        e.texture = keep;
+    }
+}
+
+/// With several things selected, the Roblox properties changed on the first go to the rest.
+fn copy_roblox_changes(
+    scene: &mut crate::scene::Scene,
+    before: &(crate::scene::RobloxData, Option<bool>),
+    after: &(crate::scene::RobloxData, Option<bool>),
+    others: &[u64],
+    project: &std::path::Path,
+) {
+    let (b, a) = (&before.0, &after.0);
+    for &id in others {
+        let Some(e) = scene.get_mut(id) else { continue };
+        if e.roblox.is_none() {
+            continue;
+        }
+        if a.transparency != b.transparency {
+            set_transparency(e, a.transparency);
+        }
+        if a.material != b.material {
+            set_material(e, &a.material, project);
+        }
+        if after.1 != before.1 {
+            e.cast_shadows = after.1.unwrap_or(true);
+        }
+        let r = e.roblox.as_mut().unwrap();
+        if a.anchored != b.anchored {
+            r.anchored = a.anchored;
+        }
+        if a.can_collide != b.can_collide {
+            r.can_collide = a.can_collide;
+        }
+        if a.can_touch != b.can_touch {
+            r.can_touch = a.can_touch;
+        }
+        if a.tags != b.tags {
+            r.tags = a.tags.clone();
+        }
+        for (key, value) in &a.props {
+            if b.props.get(key) != Some(value) {
+                r.props.insert(key.clone(), value.clone());
+            }
+        }
+        for (key, value) in &a.attributes {
+            if b.attributes.get(key) != Some(value) {
+                r.attributes.insert(key.clone(), value.clone());
+            }
+        }
     }
 }
 

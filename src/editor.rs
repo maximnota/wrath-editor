@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-use glam::{Vec2, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use wrath_game_engine::{self as w, Engine, FontId, Key, MouseButton, Rect};
 
 use crate::hub::Hub;
 use crate::project::{self, ProjectSettings};
-use crate::scene::{Entity, EntityId, Mode, Scene};
+use crate::scene::{Change, Entity, EntityId, Mode, Scene};
 use crate::scripting::{self, Input, Language, Level, Log, Scripts, World};
 use crate::sync::{self, Sync};
 use crate::ui::{theme, Ui, UiState};
@@ -105,15 +105,51 @@ pub struct Play {
     pub character: Option<crate::character::Character>,
 }
 
+/// An import running on its own thread, so the editor keeps drawing (and shows how far it's got).
+/// How objects and files are marked on the clipboard, so pasting knows what it has.
+const OBJECTS_MARK: &str = "wrath-objects:";
+const FILE_COPY: &str = "wrath-file:";
+const FILE_CUT: &str = "wrath-file-cut:";
+
+/// Copies a file, or a folder and everything in it.
+fn copy_all(from: &Path, to: &Path) -> Result<(), String> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_all(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(from, to).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+pub struct ImportJob {
+    pub name: String,
+    #[cfg(feature = "roblox-import")]
+    pub progress: std::sync::Arc<crate::roblox::Progress>,
+    #[cfg(feature = "roblox-import")]
+    pub result: Receiver<Result<crate::roblox::Imported, String>>,
+    pub started: std::time::Instant,
+}
+
 pub struct Editor {
     pub project: PathBuf,
     pub scene_path: PathBuf,
     pub scene: Scene,
     pub saved: Scene,
-    undo: Vec<Scene>,
-    redo: Vec<Scene>,
+    /// Undo and redo steps: only the entities each step changed (see `Scene::diff_back_to`).
+    undo: Vec<crate::scene::Change>,
+    redo: Vec<crate::scene::Change>,
     last: Scene,
+    /// The scene revision `track_undo` last compared.
+    last_seen: u64,
     pub selected: Option<EntityId>,
+    /// The rest of a multi-selection (from a drag box or Shift+click); `selected` is the main one.
+    pub also_selected: Vec<EntityId>,
+    /// Where a drag-to-select box started, while the left button is held on empty space.
+    select_box: Option<Vec2>,
     pub tool: Tool,
     pub sync: Sync,
     pub ui: UiState,
@@ -146,8 +182,6 @@ pub struct Editor {
     pub settings_open: bool,
     /// See `dirty`.
     dirty: bool,
-    /// Frames left to look for an edit to make an undo step of (see `track_undo`).
-    undo_check: u8,
     /// The user's Roblox Open Cloud API key (kept in ~/.wrath, not in the project), and what its
     /// field in Settings shows.
     pub roblox_key: Option<String>,
@@ -170,10 +204,16 @@ pub struct Editor {
     pub collapsed: std::collections::HashSet<EntityId>,
     /// File → Import Roblox Place is waiting for the system's file window.
     pub importing: Option<Receiver<Option<PathBuf>>>,
+    /// A Roblox place being imported on another thread.
+    pub import_job: Option<ImportJob>,
     /// The game's character has the mouse hidden for turning the camera.
     game_mouse_locked: bool,
     /// Fonts and images for Roblox GUIs, kept between plays.
     gui: crate::gui::Gui,
+    sounds: crate::sounds::Sounds,
+    particles: crate::particles::Particles,
+    /// The particles shown are the game's (cleared when it stops).
+    particles_from_play: bool,
 }
 
 impl Editor {
@@ -186,10 +226,13 @@ impl Editor {
             scene_path: PathBuf::new(),
             saved: scene.clone(),
             last: scene.clone(),
+            last_seen: 0,
             scene,
             undo: Vec::new(),
             redo: Vec::new(),
             selected: None,
+            also_selected: Vec::new(),
+            select_box: None,
             tool: Tool::Move,
             sync: Sync::default(),
             ui: UiState::default(),
@@ -202,8 +245,12 @@ impl Editor {
             play: None,
             compiling: None,
             importing: None,
+            import_job: None,
             game_mouse_locked: false,
             gui: Default::default(),
+            sounds: Default::default(),
+            particles: Default::default(),
+            particles_from_play: false,
             files: Vec::new(),
             files_checked: -10.0,
             bounds: HashMap::new(),
@@ -219,7 +266,6 @@ impl Editor {
             confirm_close: false,
             settings_open: false,
             dirty: false,
-            undo_check: 0,
             #[cfg(feature = "roblox-import")]
             roblox_key: crate::roblox_assets::api_key(),
             #[cfg(not(feature = "roblox-import"))]
@@ -359,9 +405,16 @@ impl Editor {
         self.count_fps(dt);
         if self.player {
             self.play_frame(engine, dt, Some(Rect::new(0.0, 0.0, 0.0, 0.0)));
-            if let Some(play) = &self.play {
-                let scene = play.world.scene.clone();
-                self.sync.apply(engine, &self.project, &scene);
+            if let Some(play) = &mut self.play {
+                //the scene is borrowed, not copied: a place has thousands of objects
+                self.sync.apply(engine, &self.project, &play.world.scene);
+                let dt = if play.paused { 0.0 } else { dt };
+                self.particles.bursts.extend(std::mem::take(&mut play.world.particle_bursts));
+                for (id, key, value) in std::mem::take(&mut play.world.particle_changes) {
+                    self.particles.changes.entry(id).or_default().push((key, value));
+                }
+                let camera = crate::gui::CameraInfo::of(engine, engine.window_size());
+                self.particles.update(engine, &self.project, &play.world.scene, (camera.position, camera.forward, camera.up), dt, engine.time());
                 self.flush_sync_errors();
                 let window = engine.window_size();
                 self.draw_gui(engine, Rect::new(0.0, 0.0, window.x, window.y));
@@ -378,6 +431,7 @@ impl Editor {
         }
         self.poll_compile(engine);
         self.poll_import(engine);
+        self.poll_import_job(engine);
 
         let window = engine.window_size();
         let full = Rect::new(0.0, 0.0, window.x, window.y);
@@ -385,7 +439,8 @@ impl Editor {
         let regions = self.layout.regions(window);
         let view = regions.view;
         engine.set_view_rect(Some(view));
-        let modal = self.settings_open || self.export.open || self.confirm_close || self.browser.deleting.is_some();
+        let importing = self.import_job.is_some();
+        let modal = self.settings_open || self.export.open || self.confirm_close || self.browser.deleting.is_some() || importing;
 
         let mouse = engine.mouse_position();
         let hovering = view.contains(mouse) && !modal && self.splitter == 0;
@@ -401,9 +456,17 @@ impl Editor {
             //the game only gets the keyboard and mouse while its view is the one being used
             let input = self.view_tab == ViewTab::Game && self.viewport_focused && !modal;
             self.play_frame(engine, dt, input.then_some(view));
-        } else if self.game_mouse_locked {
-            engine.set_mouse_locked(false);
-            self.game_mouse_locked = false;
+            self.particles_from_play = true;
+        } else {
+            self.sounds.stop_all(engine);
+            if self.particles_from_play {
+                self.particles.clear(engine);
+                self.particles_from_play = false;
+            }
+            if self.game_mouse_locked {
+                engine.set_mouse_locked(false);
+                self.game_mouse_locked = false;
+            }
         }
 
         //move the camera before drawing the overlay, which projects with it
@@ -431,6 +494,13 @@ impl Editor {
             self.mouse_look = false;
         }
 
+        //what scripts asked of particles
+        if let Some(play) = &mut self.play {
+            self.particles.bursts.extend(std::mem::take(&mut play.world.particle_bursts));
+            for (id, key, value) in std::mem::take(&mut play.world.particle_changes) {
+                self.particles.changes.entry(id).or_default().push((key, value));
+            }
+        }
         //make the engine show the right scene, from the right camera
         let shown = match &self.play {
             Some(play) => &play.world.scene,
@@ -447,6 +517,12 @@ impl Editor {
                 };
                 cam.apply(engine, mode);
             }
+        }
+        {
+            let step = if self.play.as_ref().is_some_and(|p| p.paused) { 0.0 } else { dt };
+            let view = engine.view_rect().map_or(engine.window_size(), |r| glam::Vec2::new(r.w, r.h));
+            let camera = crate::gui::CameraInfo::of(engine, view);
+            self.particles.update(engine, &self.project, shown, (camera.position, camera.forward, camera.up), step, engine.time());
         }
         let no_camera = self.view_tab == ViewTab::Game && game_camera.is_none();
         if self.view_tab == ViewTab::Game {
@@ -466,6 +542,9 @@ impl Editor {
         let mut ui_state = std::mem::take(&mut self.ui);
         {
             let mut ui = Ui::new(engine, &mut ui_state, font);
+            if importing {
+                ui.block();
+            }
             //the editor's background shows between the panels; the view is left clear
             for r in [
                 Rect::new(0.0, 0.0, window.x, view.y),
@@ -492,12 +571,13 @@ impl Editor {
                 crate::panels::settings_window(self, &mut ui, full);
             } else if self.export.open {
                 crate::export::window(self, &mut ui, full);
-            } else {
+            } else if !importing {
                 self.shortcuts(&mut ui);
             }
             ui.finish();
         }
         self.ui = ui_state;
+        self.draw_import_progress(engine);
 
         if editing_scene.is_none() {
             self.drop_file(engine, &regions);
@@ -518,9 +598,6 @@ impl Editor {
             self.selected = None;
         }
 
-        if engine.had_input() {
-            self.undo_check = 4;
-        }
         self.track_undo();
         let title = format!(
             "Wrath Editor - {} - {}{}",
@@ -649,17 +726,50 @@ impl Editor {
     }
 
     fn viewport_ui(&mut self, ui: &mut Ui, viewport_rect: Rect) {
+        //the extra selection only holds what's still there, and never the main one
+        if self.selected.is_none() {
+            self.also_selected.clear();
+        }
+        let (scene, main) = (&self.scene, self.selected);
+        self.also_selected.retain(|&id| Some(id) != main && scene.get(id).is_some());
         viewport::draw_icons(ui, &self.scene, self.selected);
-        if let Some(id) = self.selected {
+        for id in self.selection() {
             viewport::draw_selection(ui, &self.scene, &self.project, &mut self.bounds, id);
         }
+        let before = self.selected.map(|id| self.scene.world_matrix(id));
         let on_gizmo = match self.selected {
             Some(id) => viewport::gizmo(ui, &mut self.scene, id, self.tool, &mut self.gizmo, viewport_rect),
             None => false,
         };
+        //what the gizmo did to the main one happens to the rest of the selection too
+        if let (Some(id), Some(before)) = (self.selected, before) {
+            let after = self.scene.world_matrix(id);
+            if after != before && !self.also_selected.is_empty() {
+                self.move_others(after * before.inverse());
+            }
+        }
         let alt = ui.e.key_held(Key::LEFT_ALT) || ui.e.key_held(Key::RIGHT_ALT);
         if !on_gizmo && !alt && ui.pressed(viewport_rect) && self.ui_free(ui) {
-            self.selected = viewport::pick(ui.e, &self.scene, &self.project, &mut self.bounds, ui.mouse, self.selected);
+            self.select_box = Some(ui.mouse);
+        }
+        if let Some(start) = self.select_box {
+            let r = Rect::new(start.x.min(ui.mouse.x), start.y.min(ui.mouse.y), (start.x - ui.mouse.x).abs(), (start.y - ui.mouse.y).abs());
+            let dragged = r.w > 4.0 || r.h > 4.0;
+            if ui.e.mouse_held(MouseButton::Left) {
+                if dragged {
+                    ui.rect(r, theme::ACCENT.with_w(0.15));
+                    ui.outline(r, theme::ACCENT.with_w(0.9));
+                }
+            } else {
+                self.select_box = None;
+                if dragged {
+                    let found = viewport::in_box(ui.e, &self.scene, &self.project, &mut self.bounds, r);
+                    self.select_many(found, ui.shift());
+                } else {
+                    let hit = viewport::pick(ui.e, &self.scene, &self.project, &mut self.bounds, start, self.selected);
+                    self.click_select(hit, ui.shift());
+                }
+            }
         }
         //drag a file from the project panel into the view
         let help = match self.mode() {
@@ -677,6 +787,201 @@ impl Editor {
 
     fn ui_free(&self, ui: &Ui) -> bool {
         !ui.mouse_over_ui() && ui.s.popup.is_none()
+    }
+
+    /// The selected objects, everything under them included, as clipboard text.
+    pub fn copy_selected(&self) -> Option<String> {
+        let tops = self.selection_tops();
+        if tops.is_empty() {
+            return None;
+        }
+        let entities: Vec<&Entity> = self.scene.entities.iter().filter(|e| tops.iter().any(|&t| self.scene.is_descendant(e.id, t))).collect();
+        let copied = serde_json::json!({ "scene": self.scene_path.to_string_lossy(), "entities": entities });
+        Some(format!("{OBJECTS_MARK}{copied}"))
+    }
+
+    /// Adds copied objects (clipboard text from `copy_selected`) to the scene and selects them.
+    /// They go under the same parent as the ones they were copied from (when that's in this
+    /// scene), or `into` the selected object.
+    pub fn paste(&mut self, text: &str, into: bool) -> Result<(), String> {
+        if self.play.is_some() {
+            return Err("Stop playing to paste objects".into());
+        }
+        let Some(json) = text.strip_prefix(OBJECTS_MARK) else { return Ok(()) };
+        let copied: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("Couldn't paste: {e}"))?;
+        let same_scene = copied["scene"].as_str() == Some(&*self.scene_path.to_string_lossy());
+        let entities: Vec<Entity> = serde_json::from_value(copied["entities"].clone()).map_err(|e| format!("Couldn't paste: {e}"))?;
+        let copied_ids: std::collections::HashSet<EntityId> = entities.iter().map(|e| e.id).collect();
+        let target = if into { self.selected } else { None };
+        //where the copied tops were in the world, while the originals are still here to ask
+        let worlds: HashMap<EntityId, Mat4> = entities.iter().map(|e| {
+            let world = if same_scene && self.scene.get(e.id).is_some() { self.scene.world_matrix(e.id) } else { e.transform.matrix() };
+            (e.id, world)
+        }).collect();
+        let mut new_ids = HashMap::new();
+        let mut tops = Vec::new();
+        for e in &entities {
+            let mut copy = e.clone();
+            copy.parent = None;
+            let id = self.scene.add(copy);
+            new_ids.insert(e.id, id);
+        }
+        for e in &entities {
+            let id = new_ids[&e.id];
+            let parent = match e.parent {
+                Some(p) if copied_ids.contains(&p) => Some(new_ids[&p]),
+                _ => {
+                    tops.push(id);
+                    match target {
+                        Some(t) => Some(t),
+                        None if same_scene => e.parent.filter(|&p| self.scene.get(p).is_some()),
+                        None => None,
+                    }
+                }
+            };
+            if let Some(entity) = self.scene.get_mut(id) {
+                entity.parent = parent;
+            }
+            //pasted inside something, it keeps where it was in the world
+            if into && tops.last() == Some(&id) {
+                if let Some(t) = target {
+                    let world = worlds[&e.id];
+                    let local = self.scene.world_matrix(t).inverse() * world;
+                    if let Some(entity) = self.scene.get_mut(id) {
+                        if local.is_finite() {
+                            entity.transform.set_from_matrix(local);
+                        }
+                    }
+                }
+            }
+        }
+        if !tops.is_empty() {
+            self.selected = Some(tops.remove(0));
+            self.also_selected = tops;
+            self.lighting_selected = false;
+        }
+        Ok(())
+    }
+
+    /// Pastes a file copied (or cut) in the Project panel into the folder it shows.
+    fn paste_file(&mut self, engine: &Engine, text: &str) {
+        let (cut, rel) = match text.strip_prefix(FILE_CUT) {
+            Some(rel) => (true, rel),
+            None => (false, text.strip_prefix(FILE_COPY).unwrap_or(text)),
+        };
+        let from = self.project.join(rel);
+        let name = crate::browser::file_name(rel).to_string();
+        let folder = self.project.join(&self.browser.folder);
+        if !from.exists() {
+            self.log(Level::Warning, format!("{rel} isn't there any more"));
+            return;
+        }
+        if from.parent() == Some(folder.as_path()) && cut {
+            return; //cut and pasted where it was
+        }
+        //a free name: "x.png", then "x copy.png", "x copy 2.png"...
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && from.is_file() => (stem.to_string(), format!(".{ext}")),
+            _ => (name.clone(), String::new()),
+        };
+        let mut to = folder.join(&name);
+        let mut n = 1;
+        while to.exists() {
+            to = folder.join(if n == 1 { format!("{stem} copy{ext}") } else { format!("{stem} copy {n}{ext}") });
+            n += 1;
+        }
+        if folder.starts_with(&from) {
+            self.log(Level::Warning, "Can't paste a folder inside itself");
+            return;
+        }
+        let result = if cut { std::fs::rename(&from, &to).map_err(|e| e.to_string()) } else { copy_all(&from, &to) };
+        match result {
+            Ok(()) => {
+                let shown = self.relative(&to);
+                self.browser.selected_set(&shown);
+                self.flash(engine, format!("{} {shown}", if cut { "Moved to" } else { "Pasted" }));
+                if cut {
+                    engine.set_clipboard_text("");
+                }
+            }
+            Err(e) => self.log(Level::Error, format!("Couldn't paste {rel}: {e}")),
+        }
+    }
+
+    /// The test harness's stand-in for dragging a box in the scene view.
+    pub fn test_box_select(&mut self, engine: &Engine, r: Rect) {
+        let found = viewport::in_box(engine, &self.scene, &self.project, &mut self.bounds, r);
+        self.select_many(found, false);
+        let names: Vec<&str> = self.selection().iter().filter_map(|&id| self.scene.get(id)).map(|e| e.name.as_str()).take(12).collect();
+        println!("[test] box selected {} things: {names:?}", self.selection().len());
+    }
+
+    /// Everything selected, the main one first.
+    pub fn selection(&self) -> Vec<EntityId> {
+        self.selected.into_iter().chain(self.also_selected.iter().copied()).collect()
+    }
+
+    pub fn is_selected(&self, id: EntityId) -> bool {
+        self.selected == Some(id) || self.also_selected.contains(&id)
+    }
+
+    /// A click on one thing: it alone is selected, or with Shift it's added to (or taken out of) the selection.
+    pub fn click_select(&mut self, hit: Option<EntityId>, shift: bool) {
+        if !shift {
+            self.also_selected.clear();
+            self.selected = hit;
+            return;
+        }
+        let Some(hit) = hit else { return };
+        if self.selected == Some(hit) {
+            //taking the main one out: the next one becomes the main one
+            self.selected = if self.also_selected.is_empty() { None } else { Some(self.also_selected.remove(0)) };
+        } else if let Some(i) = self.also_selected.iter().position(|&id| id == hit) {
+            self.also_selected.remove(i);
+        } else {
+            self.also_selected.extend(self.selected.replace(hit));
+        }
+    }
+
+    /// Selects what a drag box went round (adding to the selection with Shift).
+    fn select_many(&mut self, found: Vec<EntityId>, shift: bool) {
+        if !shift {
+            self.selected = None;
+            self.also_selected.clear();
+        }
+        for id in found {
+            if self.is_selected(id) {
+                continue;
+            }
+            match self.selected {
+                None => self.selected = Some(id),
+                Some(_) => self.also_selected.push(id),
+            }
+        }
+        self.lighting_selected = false;
+    }
+
+    /// Moves the rest of the selection the way the main one moved (`delta` is in world space).
+    /// Things under another selected thing already move with it.
+    fn move_others(&mut self, delta: Mat4) {
+        let all = self.selection();
+        let others: Vec<EntityId> = self.also_selected.iter().copied().filter(|&id| !all.iter().any(|&a| a != id && self.scene.is_descendant(id, a))).collect();
+        for id in others {
+            let world = delta * self.scene.world_matrix(id);
+            let local = self.scene.parent_matrix(id).inverse() * world;
+            if let Some(e) = self.scene.get_mut(id) {
+                if local.is_finite() {
+                    e.transform.set_from_matrix(local);
+                }
+            }
+        }
+    }
+
+    /// The selected things without any that are under another selected thing
+    /// (deleting or copying a parent already takes its children along).
+    fn selection_tops(&self) -> Vec<EntityId> {
+        let all = self.selection();
+        all.iter().copied().filter(|&id| !all.iter().any(|&a| a != id && self.scene.is_descendant(id, a))).collect()
     }
 
     fn shortcuts(&mut self, ui: &mut Ui) {
@@ -706,6 +1011,33 @@ impl Editor {
             self.undo();
         } else if m && d {
             self.duplicate_selected();
+        } else if m && (ui.e.key_pressed(Key::C) || ui.e.key_pressed(Key::X)) {
+            //Cmd/Ctrl+C copies, +X cuts: files in the Project panel when the mouse is over it,
+            //otherwise the selected objects
+            let cut = ui.e.key_pressed(Key::X);
+            if self.browser_hovered {
+                if let Some(file) = self.browser.selected_path() {
+                    let mark = if cut { FILE_CUT } else { FILE_COPY };
+                    ui.e.set_clipboard_text(&format!("{mark}{file}"));
+                }
+            } else if let Some(text) = self.copy_selected() {
+                ui.e.set_clipboard_text(&text);
+                if cut {
+                    self.delete_selected();
+                }
+            }
+        } else if m && ui.e.key_pressed(Key::V) {
+            //Cmd/Ctrl+V pastes next to the originals; with Shift, inside the selected object
+            let text = ui.e.clipboard_text();
+            if self.browser_hovered && (text.starts_with(FILE_COPY) || text.starts_with(FILE_CUT)) {
+                self.paste_file(ui.e, &text);
+            } else if let Err(e) = self.paste(&text, ui.shift()) {
+                self.log(Level::Warning, e);
+            }
+        } else if m && ui.e.key_pressed(Key::A) && !self.browser_hovered {
+            //Cmd/Ctrl+A: everything in the scene
+            let ids: Vec<EntityId> = self.scene.entities.iter().map(|e| e.id).collect();
+            self.select_many(ids, false);
         } else if !m && !flying {
             let e = &*ui.e;
             if e.key_pressed(Key::NUM_1) {
@@ -726,6 +1058,7 @@ impl Editor {
                 self.delete_selected();
             } else if e.key_pressed(Key::ESCAPE) && ui.s.popup.is_none() {
                 self.selected = None;
+                self.also_selected.clear();
             }
         }
     }
@@ -738,14 +1071,22 @@ impl Editor {
         if self.play.is_some() || self.ui.busy() || self.gizmo.is_some() || self.hierarchy_drag.is_some() {
             return;
         }
-        //scenes only change from input, so they're compared only for a few frames after some
-        if self.undo_check == 0 {
+        //nothing touched the scene since it was last looked at: nothing to compare
+        if self.scene.revision.0 == self.last_seen {
             return;
         }
-        self.undo_check -= 1;
-        if self.scene != self.last {
+        self.last_seen = self.scene.revision.0;
+        let change = self.scene.diff_back_to(&self.last);
+        if !change.is_empty() {
             self.dirty = true;
-            self.undo.push(std::mem::replace(&mut self.last, self.scene.clone()));
+            //`last` catches up by taking just the changed entities, not a copy of everything
+            let forward = Change {
+                entities: change.entities.iter().map(|(id, _)| (*id, self.scene.get(*id).cloned())).collect(),
+                settings: change.settings.as_ref().map(|_| self.scene.settings.clone()),
+                next_id: self.scene.next_id,
+            };
+            self.last.apply_change(forward);
+            self.undo.push(change);
             if self.undo.len() > 200 {
                 self.undo.remove(0);
             }
@@ -754,17 +1095,17 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
-        if let Some(previous) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.scene, previous));
-            self.last = self.scene.clone();
+        if let Some(change) = self.undo.pop() {
+            self.redo.push(self.scene.apply_change(change.clone()));
+            self.last.apply_change(change);
             self.dirty = self.has_unsaved_changes();
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.scene, next));
-            self.last = self.scene.clone();
+        if let Some(change) = self.redo.pop() {
+            self.undo.push(self.scene.apply_change(change.clone()));
+            self.last.apply_change(change);
             self.dirty = self.has_unsaved_changes();
         }
     }
@@ -800,29 +1141,45 @@ impl Editor {
     }
 
     pub fn duplicate_selected(&mut self) {
-        if let Some(id) = self.selected {
+        let mut copies = Vec::new();
+        for id in self.selection_tops() {
             if let Some(copy) = self.scene.duplicate(id) {
                 if let Some(e) = self.scene.get_mut(copy) {
                     let name = e.name.trim_end_matches(" (copy)").to_string();
                     e.name = name;
                 }
-                self.selected = Some(copy);
+                copies.push(copy);
             }
+        }
+        if !copies.is_empty() {
+            self.selected = Some(copies.remove(0));
+            self.also_selected = copies;
         }
     }
 
     pub fn delete_selected(&mut self) {
-        if let Some(id) = self.selected.take() {
+        for id in self.selection_tops() {
             self.scene.remove(id);
         }
+        self.selected = None;
+        self.also_selected.clear();
     }
 
     pub fn frame_selected(&mut self) {
-        let Some(id) = self.selected else { return };
-        let world = self.scene.world_matrix(id);
-        let (scale, _, position) = world.to_scale_rotation_translation();
-        let radius = scale.abs().max_element().max(0.5);
-        self.cam().frame(position, radius);
+        let ids = self.selection();
+        if ids.is_empty() {
+            return;
+        }
+        //a box round everything selected
+        let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for &id in &ids {
+            let (scale, _, position) = self.scene.world_matrix(id).to_scale_rotation_translation();
+            let r = scale.abs().max_element().max(0.5) * 0.5;
+            min = min.min(position - Vec3::splat(r));
+            max = max.max(position + Vec3::splat(r));
+        }
+        let radius = ((max - min).length() * 0.5).max(0.5);
+        self.cam().frame((min + max) * 0.5, radius);
     }
 
     // ---- files ----
@@ -958,7 +1315,7 @@ impl Editor {
         };
         let fix = |scene: &mut Scene| {
             let mut changed = false;
-            for e in &mut scene.entities {
+            for e in scene.entities_mut() {
                 for slot in [&mut e.script, &mut e.texture] {
                     if let Some(new) = slot.as_deref().and_then(moved) {
                         *slot = Some(new);
@@ -1192,12 +1549,48 @@ impl Editor {
         outline(&scene) == outline(&template)
     }
 
+    /// Starts importing a Roblox place on another thread; `poll_import` finishes it.
     #[cfg(feature = "roblox-import")]
     pub fn import_roblox(&mut self, place: &Path) -> bool {
+        if self.import_job.is_some() {
+            self.log(Level::Warning, "An import is already running: wait for it to finish");
+            return false;
+        }
         let name = place.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        match crate::roblox::import(place, &self.project) {
+        let progress = std::sync::Arc::new(crate::roblox::Progress::default());
+        progress.set(0.0, "Starting");
+        let (send, result) = std::sync::mpsc::channel();
+        let (place, project, shared) = (place.to_path_buf(), self.project.clone(), progress.clone());
+        let spawned = std::thread::Builder::new().name("roblox import".into()).spawn(move || {
+            //a panic in the importer becomes an error, not a bar stuck forever
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::roblox::import_with(&place, &project, shared)))
+                .unwrap_or_else(|_| Err("the importer crashed (this is a bug in Wrath)".into()));
+            let _ = send.send(outcome);
+        });
+        if let Err(e) = spawned {
+            self.log(Level::Error, format!("Couldn't start importing {name}: {e}"));
+            return false;
+        }
+        self.log(Level::Info, format!("Importing {name}..."));
+        self.import_job = Some(ImportJob { name, progress, result, started: std::time::Instant::now() });
+        true
+    }
+
+    /// Finishes an import that's done: opens its scene and lists what didn't come across.
+    #[cfg(feature = "roblox-import")]
+    fn poll_import_job(&mut self, engine: &Engine) {
+        let Some(job) = &self.import_job else { return };
+        let outcome = match job.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the import stopped without saying why".into()),
+        };
+        let job = self.import_job.take().unwrap();
+        let name = job.name;
+        let seconds = job.started.elapsed().as_secs_f32();
+        match outcome {
             Ok(imported) => {
-                self.log(Level::Info, format!("Imported {name} as {}", imported.scene));
+                self.log(Level::Info, format!("Imported {name} as {} in {seconds:.1} s", imported.scene));
                 for note in imported.notes {
                     self.log(Level::Warning, note);
                 }
@@ -1211,14 +1604,55 @@ impl Editor {
                     self.log(Level::Warning, "The scene you left had unsaved changes (they're gone now; Cmd/Ctrl+Z won't bring them back)");
                 }
                 self.open_scene(self.project.join(&imported.scene));
-                true
+                self.flash(engine, "Imported the Roblox place; see the console for what didn't come across");
             }
             Err(e) => {
                 self.log(Level::Error, format!("Couldn't import {name}: {e}"));
-                false
+                self.flash(engine, "Import failed; see the console");
             }
         }
     }
+
+    #[cfg(not(feature = "roblox-import"))]
+    fn poll_import_job(&mut self, _engine: &Engine) {}
+
+    /// The import's bar over the editor: what it's doing, and how far along it is.
+    #[cfg(feature = "roblox-import")]
+    fn draw_import_progress(&mut self, engine: &mut Engine) {
+        let Some(job) = &self.import_job else { return };
+        let (fraction, stage) = job.progress.get();
+        let seconds = job.started.elapsed().as_secs_f32();
+        let window = engine.window_size();
+        //dim the editor: it's not to be used until the import is done
+        engine.ui_rect(Rect::new(0.0, 0.0, window.x, window.y), glam::Vec4::new(0.0, 0.0, 0.0, 0.45));
+        let (w, h) = (460.0f32.min(window.x - 40.0), 128.0);
+        let panel = Rect::new((window.x - w) / 2.0, (window.y - h) / 2.0, w, h);
+        engine.ui_rounded_rect(panel, 10.0, crate::ui::theme::PANEL);
+        let font = self.font;
+        engine.ui_text(font, glam::Vec2::new(panel.x + 20.0, panel.y + 16.0), 16.0, crate::ui::theme::TEXT, &format!("Importing {}", job.name));
+        let bar = Rect::new(panel.x + 20.0, panel.y + 50.0, w - 40.0, 14.0);
+        engine.ui_rounded_rect(bar, 7.0, crate::ui::theme::FIELD);
+        //something always moves, so it never looks stuck: the bar, or a glint along it
+        let filled = Rect::new(bar.x, bar.y, (bar.w * fraction).max(14.0), bar.h);
+        engine.ui_rounded_rect(filled, 7.0, crate::ui::theme::ACCENT);
+        let glint = (seconds * 0.6).fract();
+        let gx = filled.x + (filled.w - 24.0).max(0.0) * glint;
+        engine.ui_rounded_rect(Rect::new(gx, bar.y + 2.0, 24.0f32.min(filled.w), bar.h - 4.0), 5.0, glam::Vec4::new(1.0, 1.0, 1.0, 0.25));
+        let percent = format!("{:.0}%", fraction * 100.0);
+        let pw = engine.ui_text_width(font, 14.0, &percent);
+        engine.ui_text(font, glam::Vec2::new(panel.x + w - 20.0 - pw, panel.y + 74.0), 14.0, crate::ui::theme::TEXT, &percent);
+        let mut line = stage;
+        while engine.ui_text_width(font, 13.0, &line) > w - 110.0 && line.chars().count() > 4 {
+            line.pop();
+            line.pop();
+            line.push('…');
+        }
+        engine.ui_text(font, glam::Vec2::new(panel.x + 20.0, panel.y + 74.0), 13.0, crate::ui::theme::TEXT_DIM, &line);
+        engine.ui_text(font, glam::Vec2::new(panel.x + 20.0, panel.y + 98.0), 12.0, crate::ui::theme::TEXT_DIM, &format!("{seconds:.0} s"));
+    }
+
+    #[cfg(not(feature = "roblox-import"))]
+    fn draw_import_progress(&mut self, _engine: &mut Engine) {}
 
     pub fn open_file(&mut self, rel: &str) {
         let path = self.project.join(rel);
@@ -1346,6 +1780,10 @@ impl Editor {
             gui: Vec::new(),
             camera: Default::default(),
             gui_mouse: false,
+            sounds: Vec::new(),
+            sounds_ended: Vec::new(),
+            particle_bursts: Vec::new(),
+            particle_changes: Vec::new(),
         };
         self.gizmo = None;
         self.view_tab = ViewTab::Game;
@@ -1387,6 +1825,7 @@ impl Editor {
             let view = engine.view_rect().map_or(engine.window_size(), |r| glam::Vec2::new(r.w, r.h));
             play.world.camera = crate::gui::CameraInfo::of(engine, view);
             play.scripts.update(&mut play.world, dt.min(0.1));
+            self.sounds.update(engine, &mut play.world);
             if let Some(character) = &mut play.character {
                 let mut controls = match input {
                     Some(_) => crate::character::Controls::read(engine, character.first_person()),

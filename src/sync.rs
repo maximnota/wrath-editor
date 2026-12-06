@@ -24,6 +24,11 @@ pub struct Sync {
     sky: Option<(bool, [i32; 3], Option<std::path::PathBuf>)>,
     /// Problems to show in the console (a missing texture, a broken model...).
     pub errors: Vec<String>,
+    /// The scene revision last copied to the engine: when it hasn't changed, neither has
+    /// anything to copy, and the frame skips the work.
+    shown: Option<u64>,
+    /// How many times the objects were copied over (for the test harness).
+    pub full_updates: u64,
 }
 
 fn mesh_key(shape: &Shape) -> Option<String> {
@@ -148,6 +153,12 @@ impl Sync {
     /// Makes the engine show `scene`.
     pub fn apply(&mut self, engine: &mut w::Engine, project: &Path, scene: &Scene) {
         self.apply_settings(engine, project, scene);
+        if self.shown == Some(scene.revision.0) {
+            self.apply_time_of_day(engine, scene);
+            return;
+        }
+        self.shown = Some(scene.revision.0);
+        self.full_updates += 1;
 
         //let go of objects whose entity is gone or changed mesh
         let stale: Vec<EntityId> = self.objects.iter()
@@ -240,6 +251,13 @@ impl Sync {
         r.brightness = s.brightness;
         r.tint = s.tint;
         r.vignette = s.vignette.clamp(0.0, 1.0);
+        r.sun_rays = if three_d { s.sun_rays.clamp(0.0, 2.0) } else { 0.0 };
+        r.sun_rays_spread = s.sun_rays_spread.clamp(0.0, 1.0);
+        r.depth_of_field = s.depth_of_field && three_d;
+        r.focus_distance = s.focus_distance.max(0.0);
+        r.in_focus_radius = s.in_focus_radius.max(0.0);
+        r.far_blur = s.far_blur.clamp(0.0, 1.0);
+        r.near_blur = s.near_blur.clamp(0.0, 1.0);
         r.resolution_scale = s.resolution_scale.clamp(0.25, 1.0);
         //3D worlds can be big (Roblox maps are thousands of studs across); 2D needs no more
         //than the engine's own range
@@ -255,6 +273,7 @@ impl Sync {
                 .map(|e| forward(scene.world_matrix(e.id)))
         });
         let sun_direction = sun_direction.unwrap_or(w::Sky::default().sun_direction).normalize_or(Vec3::NEG_Y);
+        engine.render.sun_rays_direction = -sun_direction;
         let image = s.sky_image.as_ref().filter(|_| sky).map(|p| project.join(p)).filter(|p| p.is_file());
         let key = (sky, (sun_direction * 60.0).round().as_ivec3().to_array(), image.clone());
         if self.sky != Some(key.clone()) {

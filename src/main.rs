@@ -14,7 +14,11 @@ mod browser;
 mod character;
 mod editor;
 mod export;
+mod dds;
+mod emoji;
 mod gui;
+mod particles;
+mod sounds;
 mod hub;
 mod names;
 mod panels;
@@ -25,6 +29,8 @@ mod roblox_fonts;
 mod roblox_materials;
 #[cfg(feature = "roblox-import")]
 mod roblox_sky;
+#[cfg(feature = "roblox-import")]
+mod roblox_mesh;
 #[cfg(feature = "roblox-import")]
 mod roblox_assets;
 mod scene;
@@ -102,7 +108,9 @@ fn main() -> Result<(), String> {
     let mut frame = 0;
     engine.run(move |engine, dt| {
         FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
         editor.frame(engine, dt);
+        WORST.fetch_max(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         if wait > 0 {
             wait -= 1;
         } else if let Some(line) = test.pop() {
@@ -126,6 +134,9 @@ fn main() -> Result<(), String> {
 
 /// Frames drawn so far, for the `mark` test command.
 static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The slowest editor frame since the last `mark`, in microseconds (the editor's own work, not
+/// waiting for the screen).
+static WORST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
     static MARK: std::cell::Cell<Option<(std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
@@ -134,12 +145,15 @@ thread_local! {
 /// One line of a WRATH_TEST script; gives back how many frames to wait after it.
 fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u32 {
     let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
-    if line != "wait_play" {
+    if line != "wait_play" && line != "wait_import" {
         println!("[test] {line}");
     }
     match command {
         "open" => editor.open_scene(editor.project.join(rest)),
-        "select" => editor.selected = editor.scene.find_by_name(rest),
+        "select" => {
+            let id = editor.scene.find_by_name(rest);
+            editor.click_select(id, false);
+        }
         "script" => {
             let (name, script) = rest.split_once(' ').unwrap_or((rest, ""));
             if let Some(id) = editor.scene.find_by_name(name) {
@@ -154,7 +168,11 @@ fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u3
             if let Some((then, before)) = MARK.with(|m| m.replace(Some((now, frames)))) {
                 let n = (frames - before).max(1);
                 let ms = (now - then).as_secs_f64() * 1000.0 / n as f64;
-                println!("[test] {rest}: {ms:.2} ms a frame over {n} frames");
+                let worst = WORST.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+                println!(
+                    "[test] {rest}: {ms:.2} ms a frame over {n} frames, slowest {worst:.1} ms, {} scene copies",
+                    editor.sync.full_updates
+                );
             }
         }
         "drive" => {
@@ -200,6 +218,31 @@ fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u3
         "import" => {
             editor.import_roblox(std::path::Path::new(rest));
         }
+        "copy_paste" => {
+            //copy_paste [into]: copies the selection and pastes it straight back (without the
+            //system clipboard), as Cmd+C then Cmd+V (or Cmd+Shift+V) would
+            let before = editor.scene.entities.len();
+            let Some(text) = editor.copy_selected() else { println!("[test] nothing selected to copy"); return 1 };
+            let from = editor.selected;
+            let result = editor.paste(&text, rest == "into");
+            let pasted = editor.selected.and_then(|id| editor.scene.get(id));
+            println!(
+                "[test] copied {} bytes, pasted {} objects ({result:?}); new main {:?} named {:?} under {:?} (copied from {from:?}), {} more selected",
+                text.len(),
+                editor.scene.entities.len() - before,
+                editor.selected,
+                pasted.map(|e| e.name.clone()),
+                pasted.and_then(|e| e.parent),
+                editor.also_selected.len()
+            );
+        }
+        "box_select" => {
+            //box_select x0 y0 x1 y1: what a drag-to-select box over that part of the window picks
+            let n: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            if let [x0, y0, x1, y1] = n.as_slice() {
+                editor.test_box_select(engine, wrath_game_engine::Rect::new(*x0, *y0, x1 - x0, y1 - y0));
+            }
+        }
         "light" => {
             //light <setting> <json value>: changes one of the scene's Lighting settings
             let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -221,9 +264,14 @@ fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u3
         }
         "stop" => editor.stop_play(),
         "wait" => return rest.parse().unwrap_or(1),
+        "wait_import" => return if editor.import_job.is_some() { u32::MAX } else { 0 },
         "wait_play" => return if editor.play.is_none() && editor.compiling.is_some() { u32::MAX } else { 0 },
         "shot" => engine.save_screenshot(rest),
-        "undo" => editor.undo(),
+        "undo" | "redo" => {
+            let before = (editor.scene.entities.len(), editor.can_undo(), editor.can_redo());
+            if rest.is_empty() && line.starts_with("undo") { editor.undo() } else { editor.redo() }
+            println!("[test] {line}: {} -> {} objects (could undo {}, redo {})", before.0, editor.scene.entities.len(), before.1, before.2);
+        }
         "build" => editor.build_game(engine),
         "export" => {
             //export <mac|mac-intel|windows|linux> <folder>

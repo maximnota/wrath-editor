@@ -1,5 +1,6 @@
 //! Built-in shapes: the engine's primitives plus a few the editor makes itself (wedge, corner
-//! wedge, cylinder), which Roblox places use a lot. All of them fit the -0.5..0.5 box.
+//! wedge, cylinder), which Roblox places use a lot, and rounded boxes ("roundbox", and the
+//! rounder "softbox") for the default character. All of them fit the -0.5..0.5 box.
 
 use glam::{Vec2, Vec3};
 use wrath_game_engine::{MeshSource, Vertex};
@@ -22,6 +23,8 @@ pub fn mesh(name: &str) -> Option<MeshSource<'static>> {
         "wedge" => wedge(),
         "cornerwedge" => corner_wedge(),
         "cylinder" => cylinder(32),
+        "roundbox" => rounded_box(0.14),
+        "softbox" => rounded_box(0.3),
         _ => return None,
     };
     Some(MeshSource::Custom(vertices, indices))
@@ -126,6 +129,47 @@ fn cylinder(segments: u32) -> (Vec<Vertex>, Vec<u32>) {
     m.finish()
 }
 
+/// A box with its edges and corners rounded off by `radius`: each face is a grid, flat in
+/// the middle, whose outer rows bend round onto the next face.
+fn rounded_box(radius: f32) -> (Vec<Vertex>, Vec<u32>) {
+    use std::f32::consts::FRAC_PI_2;
+    let inner = 0.5 - radius;
+    //the grid lines along each face: evenly spaced round the bend, then straight across
+    let bend = 4;
+    let mut lines: Vec<f32> = (0..=bend).map(|k| -inner - radius * (k as f32 / bend as f32 * FRAC_PI_2).cos()).collect();
+    lines.extend(lines.clone().iter().rev().map(|t| -t));
+    let mut m = Builder::default();
+    let round = |p: Vec3, face: Vec3| {
+        let core = p.clamp(Vec3::splat(-inner), Vec3::splat(inner));
+        let normal = (p - core).normalize_or(face);
+        (core + normal * radius, normal)
+    };
+    for axis in 0..3 {
+        for sign in [-1.0f32, 1.0] {
+            let mut face = Vec3::ZERO;
+            face[axis] = sign;
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let at = |a: f32, b: f32| {
+                let mut p = face * 0.5;
+                p[u] = a;
+                p[v] = b;
+                round(p, face)
+            };
+            for i in 0..lines.len() - 1 {
+                for j in 0..lines.len() - 1 {
+                    let c = [at(lines[i], lines[j]), at(lines[i + 1], lines[j]), at(lines[i + 1], lines[j + 1]), at(lines[i], lines[j + 1])];
+                    if (c[0].0 - c[2].0).length_squared() < 1e-10 {
+                        continue;
+                    }
+                    m.triangle([c[0].0, c[1].0, c[2].0], [c[0].1, c[1].1, c[2].1]);
+                    m.triangle([c[0].0, c[2].0, c[3].0], [c[0].1, c[2].1, c[3].1]);
+                }
+            }
+        }
+    }
+    m.finish()
+}
+
 /// The corners of a built-in shape that's a convex polyhedron, for collisions (None for the
 /// round ones, which physics has exact shapes for).
 pub fn corners(name: &str) -> Option<Vec<Vec3>> {
@@ -133,7 +177,7 @@ pub fn corners(name: &str) -> Option<Vec<Vec3>> {
     let bottom = [Vec3::new(-h, -h, -h), Vec3::new(h, -h, -h), Vec3::new(h, -h, h), Vec3::new(-h, -h, h)];
     let mut points = bottom.to_vec();
     match normalise(name).as_str() {
-        "cube" => points.extend(bottom.map(|p| p + Vec3::Y)),
+        "cube" | "roundbox" | "softbox" => points.extend(bottom.map(|p| p + Vec3::Y)),
         "wedge" => points.extend([Vec3::new(-h, h, h), Vec3::new(h, h, h)]),
         "cornerwedge" => points.push(Vec3::new(h, h, -h)),
         "pyramid" => points.push(Vec3::new(0.0, h, 0.0)),

@@ -117,6 +117,25 @@ pub struct World {
     /// The mouse is over a GUI that takes it (a button, a scrolling list): the game's camera
     /// leaves the mouse wheel alone then.
     pub gui_mouse: bool,
+    /// What scripts asked of sounds this frame.
+    pub sounds: Vec<SoundCmd>,
+    /// Sound objects that finished playing since scripts last looked.
+    pub sounds_ended: Vec<EntityId>,
+    /// ParticleEmitter:Emit calls this frame: emitter, how many.
+    pub particle_bursts: Vec<(EntityId, u32)>,
+    /// Emitter properties scripts set (Enabled, Rate...).
+    pub particle_changes: Vec<(EntityId, String, serde_json::Value)>,
+}
+
+/// Playing, stopping or changing a Sound object.
+#[derive(Clone, Debug)]
+pub enum SoundCmd {
+    /// `rolloff`: how far it's heard at full volume and at all, for one in a part.
+    Play { entity: EntityId, content: String, volume: f32, speed: f32, looped: bool, from: f32, rolloff: (f32, f32) },
+    Stop(EntityId),
+    Set { entity: EntityId, volume: f32, speed: f32 },
+    /// A sound file of the project, played once from start to end (scripts' `play_sound`).
+    PlayFile { path: String, volume: f32 },
 }
 
 /// A Roblox character's state.
@@ -368,8 +387,69 @@ pub fn mouse_position() -> Vec2 {
     with_world(|w| w.input.mouse).unwrap_or(Vec2::ZERO)
 }
 
+/// The point of the game world under the mouse, on the z = 0 plane (where a 2D game is).
+pub fn mouse_world() -> Vec3 {
+    with_world(|w| {
+        //the mouse is in window points, the view's size too
+        w.camera.on_ground_plane(w.input.mouse * (w.camera.view / w.input.view.max(Vec2::ONE)))
+    })
+    .flatten()
+    .unwrap_or(Vec3::ZERO)
+}
+
 pub fn time() -> f32 {
     with_world(|w| w.time).unwrap_or(0.0)
+}
+
+/// Plays a sound file from the project ("sounds/jump.wav"), 0-1 volume. Many can play at once.
+pub fn play_sound(path: &str, volume: f32) {
+    with_world(|w| w.sounds.push(SoundCmd::PlayFile { path: path.to_string(), volume: volume.max(0.0) }));
+}
+
+/// Where a game's saved values live: `~/.wrath/saves/<project name>.json`, outside the project
+/// so an exported game (and its read-only app bundle) keeps them too.
+fn save_file(project: &Path) -> PathBuf {
+    let name = std::fs::read_to_string(project.join("project.json")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("name")?.as_str().map(String::from))
+        .or_else(|| project.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "game".into());
+    let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".wrath").join("saves").join(format!("{name}.json"))
+}
+
+fn read_saves(file: &Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(file).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| match v {
+            serde_json::Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Keeps a value (a number, text or true/false; null forgets it) between runs of the game.
+pub fn save(key: &str, value: serde_json::Value) -> Result<(), String> {
+    let project = with_world(|w| w.project.clone()).ok_or("Not playing")?;
+    let file = save_file(&project);
+    let mut saves = read_saves(&file);
+    if value.is_null() {
+        saves.remove(key);
+    } else {
+        saves.insert(key.to_string(), value);
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't save {key}: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(saves)).map_err(|e| e.to_string())?;
+    std::fs::write(&file, text).map_err(|e| format!("Couldn't save {key}: {e}"))
+}
+
+/// A value kept with `save`, or None if there isn't one.
+pub fn load(key: &str) -> Option<serde_json::Value> {
+    let project = with_world(|w| w.project.clone())?;
+    read_saves(&save_file(&project)).remove(key)
 }
 
 // ---- running scripts ----

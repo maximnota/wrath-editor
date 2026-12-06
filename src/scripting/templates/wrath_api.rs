@@ -24,6 +24,11 @@ pub struct Api {
     pub instantiate: extern "C" fn(id: u64) -> u64,
     pub destroy: extern "C" fn(id: u64),
     pub overlaps: extern "C" fn(a: u64, b: u64) -> bool,
+    pub play_sound: extern "C" fn(path: *const u8, len: usize, volume: f32),
+    pub save_text: extern "C" fn(key: *const u8, len: usize, value: *const u8, value_len: usize) -> bool,
+    pub save_number: extern "C" fn(key: *const u8, len: usize, value: f64) -> bool,
+    pub load: extern "C" fn(key: *const u8, len: usize, out: *mut u8, capacity: usize) -> usize,
+    pub mouse_world: extern "C" fn(out: *mut f32),
 }
 
 /// A colour, each part from 0 to 255 (more makes lights and emission glow).
@@ -275,6 +280,54 @@ impl Ctx<'_> {
         let mut out = [0.0f32; 2];
         (self.api.mouse_position)(out.as_mut_ptr());
         (out[0], out[1])
+    }
+
+    /// Plays a sound file of the project once: `ctx.play_sound("sounds/jump.wav", 1.0)`.
+    pub fn play_sound(&mut self, path: &str, volume: f32) {
+        (self.api.play_sound)(path.as_ptr(), path.len(), volume);
+    }
+
+    /// Keeps text between runs of the game (in ~/.wrath/saves).
+    pub fn save(&mut self, key: &str, value: &str) {
+        (self.api.save_text)(key.as_ptr(), key.len(), value.as_ptr(), value.len());
+    }
+
+    /// Keeps a number between runs of the game.
+    pub fn save_number(&mut self, key: &str, value: f64) {
+        (self.api.save_number)(key.as_ptr(), key.len(), value);
+    }
+
+    /// Forgets a saved value.
+    pub fn forget(&mut self, key: &str) {
+        (self.api.save_text)(key.as_ptr(), key.len(), std::ptr::null(), 0);
+    }
+
+    /// A value kept with `save` or `save_number`, as text; None if there isn't one.
+    pub fn load(&self, key: &str) -> Option<String> {
+        let mut buffer = vec![0u8; 256];
+        loop {
+            let len = (self.api.load)(key.as_ptr(), key.len(), buffer.as_mut_ptr(), buffer.len());
+            if len == usize::MAX {
+                return None;
+            }
+            if len <= buffer.len() {
+                buffer.truncate(len);
+                return Some(String::from_utf8_lossy(&buffer).into_owned());
+            }
+            buffer = vec![0u8; len];
+        }
+    }
+
+    /// A number kept with `save_number`; None if there isn't one.
+    pub fn load_number(&self, key: &str) -> Option<f64> {
+        self.load(key)?.parse().ok()
+    }
+
+    /// The point of the game world under the mouse, on the z = 0 plane (where a 2D game is).
+    pub fn mouse_world(&self) -> Vec3 {
+        let mut out = [0.0f32; 3];
+        (self.api.mouse_world)(out.as_mut_ptr());
+        vec3(out[0], out[1], out[2])
     }
 
     /// Writes a line to the editor's console.

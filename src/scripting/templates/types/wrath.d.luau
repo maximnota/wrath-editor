@@ -27,7 +27,15 @@ declare wrath: {
 	mouse_held: (button: string?) -> boolean,
 	mouse_pressed: (button: string?) -> boolean,
 	mouse_position: () -> vector,
+	--- the point of the game world under the mouse, on the z = 0 plane (where a 2D game is)
+	mouse_world: () -> vector,
 	time: () -> number,
+	--- plays a sound file of the project once, e.g. "sounds/jump.wav"; volume 0 to 1 (default 1)
+	play_sound: (path: string, volume: number?) -> (),
+	--- keeps a number, text or true/false between runs of the game (nil forgets it)
+	save: (key: string, value: number | string | boolean | nil) -> (),
+	--- a value kept with save, or `default` if there isn't one
+	load: (key: string, default: any?) -> any,
 	rgb: (r: number, g: number, b: number, a: number?) -> { number },
 	hex: (code: string) -> { number },
 }

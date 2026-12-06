@@ -405,6 +405,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
+name = "draco-core"
+version = "2.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8988cf631934c7cb351b4947a7d41eaca56241ec0670101b517c70aaf071e5c"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2563,6 +2572,8 @@ dependencies = [
 name = "wrath-editor"
 version = "0.1.0"
 dependencies = [
+ "draco-core",
+ "fontdue",
  "glam 0.34.3",
  "libloading",
  "mlua",
@@ -2576,6 +2587,7 @@ dependencies = [
  "rbx_xml",
  "serde",
  "serde_json",
+ "ttf-parser",
  "ureq",
  "wrath-game-engine",
  "zune-jpeg",
