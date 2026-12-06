@@ -7,6 +7,7 @@
 //! A game made with Build is this same program next to a copy of the project; it notices the
 //! project and plays it.
 
+mod browser;
 mod editor;
 mod hub;
 mod names;

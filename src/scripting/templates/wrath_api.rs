@@ -26,6 +26,40 @@ pub struct Api {
     pub overlaps: extern "C" fn(a: u64, b: u64) -> bool,
 }
 
+/// A colour, each part from 0 to 255 (more makes lights and emission glow).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    pub const WHITE: Color = Color::rgb(255, 255, 255);
+    pub const BLACK: Color = Color::rgb(0, 0, 0);
+
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
+        Color::rgba(r, g, b, 255)
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color { r: r as f32, g: g as f32, b: b as f32, a: a as f32 }
+    }
+
+    /// "#ff8000", "ff8000cc" or "#f80"; white if it isn't a colour code.
+    pub fn hex(code: &str) -> Color {
+        let code = code.trim().trim_start_matches('#');
+        let digits: Option<Vec<u8>> = code.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
+        let bytes: Vec<u8> = match digits {
+            Some(d) if d.len() == 3 || d.len() == 4 => d.iter().map(|x| x * 17).collect(),
+            Some(d) if d.len() == 6 || d.len() == 8 => d.chunks(2).map(|p| p[0] * 16 + p[1]).collect(),
+            _ => return Color::WHITE,
+        };
+        Color::rgba(bytes[0], bytes[1], bytes[2], bytes.get(3).copied().unwrap_or(255))
+    }
+}
+
 /// A 3D vector.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec3 {
@@ -160,13 +194,15 @@ impl Ctx<'_> {
         self.set(o, SCALE, [s.x, s.y, s.z, 0.0]);
     }
 
-    /// [r, g, b, a]
-    pub fn color(&self, o: Object) -> [f32; 4] {
-        self.get(o, COLOR)
+    /// From 0 to 255, like the inspector.
+    pub fn color(&self, o: Object) -> Color {
+        let [r, g, b, a] = self.get(o, COLOR).map(|v| v * 255.0);
+        Color { r, g, b, a }
     }
 
-    pub fn set_color(&mut self, o: Object, c: [f32; 4]) {
-        self.set(o, COLOR, c);
+    /// `ctx.set_color(me, Color::rgb(255, 128, 0))` or `ctx.set_color(me, Color::hex("#ff8000"))`.
+    pub fn set_color(&mut self, o: Object, c: Color) {
+        self.set(o, COLOR, [c.r, c.g, c.b, c.a].map(|v| v / 255.0));
     }
 
     pub fn active(&self, o: Object) -> bool {

@@ -16,9 +16,79 @@ use crate::ui::{theme, Ui, UiState};
 use crate::viewport::{self, EditorCamera, GizmoDrag, Tool};
 
 pub const TOOLBAR: f32 = 40.0;
-pub const LEFT: f32 = 240.0;
-pub const RIGHT: f32 = 330.0;
-pub const BOTTOM: f32 = 200.0;
+/// Space between panels.
+pub const GAP: f32 = 4.0;
+/// Height of the Scene / Game tabs over the view.
+pub const TABS: f32 = 28.0;
+
+/// Panel sizes, which can be dragged; kept in ~/.wrath/layout.json.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub left: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self { left: 260.0, right: 340.0, bottom: 250.0 }
+    }
+}
+
+impl Layout {
+    fn file() -> PathBuf {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+        home.join(".wrath").join("layout.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Some(dir) = Self::file().parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(Self::file(), text);
+        }
+    }
+
+    /// Where everything goes in a window this size.
+    pub fn regions(&self, window: Vec2) -> Regions {
+        let w = window.x;
+        let h = window.y;
+        let right = self.right.clamp(220.0, (w * 0.45).max(220.0));
+        let bottom = self.bottom.clamp(120.0, ((h - TOOLBAR) * 0.7).max(120.0));
+        let left = self.left.clamp(160.0, ((w - right) * 0.45).max(160.0));
+        let top = TOOLBAR + GAP;
+        let toolbar = Rect::new(0.0, 0.0, w, TOOLBAR);
+        let inspector = Rect::new(w - right, top, right - GAP, h - top - GAP);
+        let project = Rect::new(GAP, h - bottom, w - right - 2.0 * GAP, bottom - GAP);
+        let hierarchy = Rect::new(GAP, top, left - 2.0 * GAP, project.y - GAP - top);
+        let center = Rect::new(left, top, w - right - left - GAP, project.y - GAP - top);
+        let (tabs, view) = center.cut_top(TABS);
+        Regions { toolbar, hierarchy, inspector, project, tabs, view }
+    }
+}
+
+pub struct Regions {
+    pub toolbar: Rect,
+    pub hierarchy: Rect,
+    pub inspector: Rect,
+    pub project: Rect,
+    pub tabs: Rect,
+    pub view: Rect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewTab {
+    /// The editor's own camera, with the grid and gizmos.
+    Scene,
+    /// What the scene's camera sees: the game as players will.
+    Game,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BottomTab {
@@ -57,7 +127,6 @@ pub struct Editor {
     files_checked: f32,
     pub bounds: HashMap<String, (Vec3, Vec3)>,
     pub hierarchy_drag: Option<(EntityId, Vec2, bool)>,
-    pub selected_file: Option<String>,
     pub status: Option<(String, f32)>,
     fps: (f32, u32, f32),
     pub player: bool,
@@ -71,6 +140,19 @@ pub struct Editor {
     pub confirm_close: bool,
     /// The Settings window is showing.
     pub settings_open: bool,
+    pub layout: Layout,
+    /// Which panel edge is being dragged: 1 hierarchy, 2 inspector, 3 project.
+    splitter: u8,
+    pub view_tab: ViewTab,
+    /// Every folder in the project (relative paths), for the Project panel.
+    pub folders: Vec<String>,
+    pub browser: crate::browser::Browser,
+    /// The Hierarchy row under the mouse this frame, for dropping files on.
+    pub hierarchy_hover: Option<EntityId>,
+    /// The mouse is over the Project panel, so Delete means files there.
+    pub browser_hovered: bool,
+    /// Hierarchy rows whose children are hidden.
+    pub collapsed: std::collections::HashSet<EntityId>,
 }
 
 impl Editor {
@@ -102,7 +184,6 @@ impl Editor {
             files_checked: -10.0,
             bounds: HashMap::new(),
             hierarchy_drag: None,
-            selected_file: None,
             status: None,
             fps: (0.0, 0, 0.0),
             player,
@@ -112,6 +193,14 @@ impl Editor {
             hub: None,
             confirm_close: false,
             settings_open: false,
+            layout: Layout::load(),
+            splitter: 0,
+            view_tab: ViewTab::Scene,
+            folders: Vec::new(),
+            browser: Default::default(),
+            hierarchy_hover: None,
+            browser_hovered: false,
+            collapsed: Default::default(),
         };
         match project {
             Some(path) => {
@@ -227,7 +316,7 @@ impl Editor {
     pub fn frame(&mut self, engine: &mut Engine, dt: f32) {
         self.count_fps(dt);
         if self.player {
-            self.play_frame(engine, dt);
+            self.play_frame(engine, dt, Some(Rect::new(0.0, 0.0, 0.0, 0.0)));
             if let Some(play) = &self.play {
                 let scene = play.world.scene.clone();
                 self.sync.apply(engine, &self.project, &scene);
@@ -247,46 +336,40 @@ impl Editor {
 
         let window = engine.window_size();
         let full = Rect::new(0.0, 0.0, window.x, window.y);
-        let (toolbar, rest) = full.cut_top(TOOLBAR);
-        let viewport_rect = if self.play.is_some() {
-            rest
-        } else {
-            let (left, rest) = rest.cut_left(LEFT);
-            let (middle, _right) = rest.cut_left((rest.w - RIGHT).max(0.0));
-            let (view, _bottom) = middle.cut_top((middle.h - BOTTOM).max(0.0));
-            let _ = left;
-            view
-        };
+        self.drag_splitters(engine);
+        let regions = self.layout.regions(window);
+        let view = regions.view;
+        engine.set_view_rect(Some(view));
+        let modal = self.settings_open || self.confirm_close || self.browser.deleting.is_some();
 
-        //move the scene's camera before drawing the overlay, which projects with it
+        let mouse = engine.mouse_position();
+        let hovering = view.contains(mouse) && !modal && self.splitter == 0;
+        if engine.mouse_pressed(MouseButton::Right) || engine.mouse_pressed(MouseButton::Middle) || engine.mouse_pressed(MouseButton::Left) {
+            self.clicked_on_viewport = hovering && !self.ui.typing();
+            self.viewport_focused = hovering && self.ui.popup.is_none();
+        }
         if self.play.is_some() {
-            self.play_frame(engine, dt);
-        } else {
-            let mode = self.mode();
-            let mouse = engine.mouse_position();
-            let hovering = viewport_rect.contains(mouse);
-            if engine.mouse_pressed(MouseButton::Right) || engine.mouse_pressed(MouseButton::Middle) || engine.mouse_pressed(MouseButton::Left) {
-                self.clicked_on_viewport = hovering && !self.ui.typing();
-                self.viewport_focused = hovering && self.ui.popup.is_none();
-            }
+            //the game only gets the keyboard and mouse while its view is the one being used
+            let input = self.view_tab == ViewTab::Game && self.viewport_focused && !modal;
+            self.play_frame(engine, dt, input.then_some(view));
+        }
+
+        //move the camera before drawing the overlay, which projects with it
+        let mode = self.mode();
+        if self.view_tab == ViewTab::Scene {
             let modifier = [Key::LEFT_GUI, Key::RIGHT_GUI, Key::LEFT_CTRL, Key::RIGHT_CTRL].iter().any(|&k| engine.key_held(k));
-            let keys = self.viewport_focused && !self.ui.typing() && !modifier;
+            let keys = self.viewport_focused && !self.ui.typing() && !modifier && !modal;
             let any_held = engine.mouse_held(MouseButton::Right) || engine.mouse_held(MouseButton::Middle) || engine.mouse_held(MouseButton::Left);
             if !any_held && !hovering {
                 self.clicked_on_viewport = false;
             }
             let drive = self.clicked_on_viewport || hovering || keys;
-            if drive && self.ui.popup.is_none() {
+            if drive && self.ui.popup.is_none() && !modal {
                 self.cam().control(engine, mode, hovering, keys, dt);
             }
-            let cam = match mode {
-                Mode::ThreeD => &self.camera,
-                Mode::TwoD => &self.camera_2d,
-            };
-            cam.apply(engine, mode);
         }
 
-        //make the engine show the right scene
+        //make the engine show the right scene, from the right camera
         let shown = match &self.play {
             Some(play) => play.world.scene.clone(),
             None => self.scene.clone(),
@@ -294,45 +377,81 @@ impl Editor {
         self.sync.apply(engine, &self.project, &shown);
         self.flush_sync_errors();
         self.show_grid(engine);
-        if let Some(play) = &self.play {
-            match play.world.scene.entities.iter().find(|e| e.camera.is_some() && play.world.scene.active_in_hierarchy(e.id)) {
-                Some(camera) => sync::apply_camera(engine, &play.world.scene, camera),
-                None => self.camera.apply(engine, play.world.scene.settings.mode),
+        let game_camera = shown.entities.iter().find(|e| e.camera.is_some() && shown.active_in_hierarchy(e.id));
+        match (self.view_tab, game_camera) {
+            (ViewTab::Game, Some(camera)) => sync::apply_camera(engine, &shown, camera),
+            _ => {
+                let cam = match mode {
+                    Mode::ThreeD => &self.camera,
+                    Mode::TwoD => &self.camera_2d,
+                };
+                cam.apply(engine, mode);
             }
         }
+        let no_camera = self.view_tab == ViewTab::Game && game_camera.is_none();
+
+        //while playing, the panels show and change the running game, like Unity; it's thrown
+        //away on Stop
+        let editing_scene = match &mut self.play {
+            Some(play) => Some(std::mem::replace(&mut self.scene, std::mem::take(&mut play.world.scene))),
+            None => None,
+        };
 
         let font = self.font;
         let mut ui_state = std::mem::take(&mut self.ui);
         {
             let mut ui = Ui::new(engine, &mut ui_state, font);
+            //the editor's background shows between the panels; the view is left clear
+            for r in [
+                Rect::new(0.0, 0.0, window.x, view.y),
+                Rect::new(0.0, view.y + view.h, window.x, window.y - view.y - view.h),
+                Rect::new(0.0, view.y, view.x, view.h),
+                Rect::new(view.x + view.w, view.y, window.x - view.x - view.w, view.h),
+            ] {
+                ui.rect(r, theme::BG);
+            }
+            crate::panels::view_tabs(self, &mut ui, regions.tabs, no_camera);
+            if self.view_tab == ViewTab::Scene && !modal {
+                self.viewport_ui(&mut ui, view);
+            }
+            crate::panels::left(self, &mut ui, regions.hierarchy);
+            crate::panels::right(self, &mut ui, regions.inspector);
+            crate::panels::bottom(self, &mut ui, regions.project);
+            self.draw_splitters(&mut ui, &regions);
+            crate::panels::toolbar(self, &mut ui, regions.toolbar);
             if self.confirm_close {
                 crate::panels::confirm_close(self, &mut ui, full);
-            } else if self.play.is_none() {
-                if !self.settings_open {
-                    self.viewport_ui(&mut ui, viewport_rect);
-                }
-                crate::panels::left(self, &mut ui, Rect::new(0.0, TOOLBAR, LEFT, window.y - TOOLBAR));
-                crate::panels::right(self, &mut ui, Rect::new(window.x - RIGHT, TOOLBAR, RIGHT, window.y - TOOLBAR));
-                crate::panels::bottom(self, &mut ui, Rect::new(LEFT, window.y - BOTTOM, window.x - LEFT - RIGHT, BOTTOM));
+            } else if self.browser.deleting.is_some() {
+                crate::browser::confirm_delete(self, &mut ui, full);
+            } else if self.settings_open {
+                crate::panels::settings_window(self, &mut ui, full);
             } else {
-                crate::panels::play_overlay(self, &mut ui, viewport_rect);
-            }
-            if !self.confirm_close {
-                crate::panels::toolbar(self, &mut ui, toolbar);
-                if self.settings_open && self.play.is_none() {
-                    crate::panels::settings_window(self, &mut ui, full);
-                } else {
-                    self.shortcuts(&mut ui);
-                }
+                self.shortcuts(&mut ui);
             }
             ui.finish();
         }
         self.ui = ui_state;
 
-        self.track_undo();
-        if self.selected.is_some_and(|id| self.scene.get(id).is_none()) {
+        if editing_scene.is_none() {
+            self.drop_file(engine, &regions);
+        } else if !engine.mouse_held(MouseButton::Left) {
+            self.browser.drag = None;
+        }
+        if let Some(scene) = editing_scene {
+            let world = std::mem::replace(&mut self.scene, scene);
+            if let Some(play) = &mut self.play {
+                play.world.scene = world;
+            }
+        }
+        let current = match &self.play {
+            Some(play) => &play.world.scene,
+            None => &self.scene,
+        };
+        if self.selected.is_some_and(|id| current.get(id).is_none()) {
             self.selected = None;
         }
+
+        self.track_undo();
         let title = format!(
             "Wrath Editor - {} - {}{}",
             self.project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -342,7 +461,58 @@ impl Editor {
         engine.set_window_title(&title);
     }
 
+    /// Dragging the edges between panels resizes them.
+    fn drag_splitters(&mut self, engine: &Engine) {
+        let window = engine.window_size();
+        let r = self.layout.regions(window);
+        let m = engine.mouse_position();
+        if engine.mouse_pressed(MouseButton::Left) && self.ui.popup.is_none() && !self.settings_open && !self.confirm_close {
+            let near = |a: f32, b: f32| (a - b).abs() <= GAP + 2.0;
+            self.splitter = if near(m.x, r.hierarchy.x + r.hierarchy.w + GAP / 2.0) && m.y > r.hierarchy.y && m.y < r.hierarchy.y + r.hierarchy.h {
+                1
+            } else if near(m.x, r.inspector.x - GAP / 2.0) && m.y > r.inspector.y {
+                2
+            } else if near(m.y, r.project.y - GAP / 2.0) && m.x < r.project.x + r.project.w {
+                3
+            } else {
+                0
+            };
+        }
+        if self.splitter != 0 {
+            match self.splitter {
+                1 => self.layout.left = m.x + GAP / 2.0,
+                2 => self.layout.right = window.x - m.x + GAP / 2.0,
+                _ => self.layout.bottom = window.y - m.y + GAP / 2.0,
+            }
+            if !engine.mouse_held(MouseButton::Left) {
+                self.splitter = 0;
+                let r = self.layout.regions(window);
+                //keep what was actually used, not what the mouse asked for
+                self.layout.left = r.hierarchy.w + 2.0 * GAP;
+                self.layout.right = r.inspector.w + GAP;
+                self.layout.bottom = r.project.h + GAP;
+                self.layout.save();
+            }
+        }
+    }
+
+    fn draw_splitters(&self, ui: &mut Ui, r: &Regions) {
+        let m = ui.mouse;
+        let lines = [
+            (1, Rect::new(r.hierarchy.x + r.hierarchy.w + 1.0, r.hierarchy.y + 6.0, 2.0, r.hierarchy.h - 12.0)),
+            (2, Rect::new(r.inspector.x - 3.0, r.inspector.y + 6.0, 2.0, r.inspector.h - 12.0)),
+            (3, Rect::new(r.project.x + 6.0, r.project.y - 3.0, r.project.w - 12.0, 2.0)),
+        ];
+        for (which, line) in lines {
+            let hot = self.splitter == which || (self.splitter == 0 && line.shrink(-4.0).contains(m));
+            if hot {
+                ui.round(line, theme::ACCENT);
+            }
+        }
+    }
+
     fn hub_frame(&mut self, engine: &mut Engine) {
+        engine.set_view_rect(None);
         self.sync.apply(engine, &self.project, &Scene::default());
         engine.grid.visible = false;
         let window = engine.window_size();
@@ -386,7 +556,7 @@ impl Editor {
 
     fn show_grid(&mut self, engine: &mut Engine) {
         let grid = &mut engine.grid;
-        grid.visible = self.play.is_none() && !self.player;
+        grid.visible = self.view_tab == ViewTab::Scene && !self.player;
         match self.mode() {
             Mode::ThreeD => {
                 let height = self.camera.position(Mode::ThreeD).y.abs();
@@ -475,6 +645,10 @@ impl Editor {
                 self.tool = Tool::Scale;
             } else if f {
                 self.frame_selected();
+            } else if delete && self.browser_hovered {
+                if let Some(file) = self.browser.selected_path() {
+                    self.browser.deleting = Some(file);
+                }
             } else if delete {
                 self.delete_selected();
             } else if e.key_pressed(Key::ESCAPE) && ui.s.popup.is_none() {
@@ -629,7 +803,7 @@ impl Editor {
     }
 
     pub fn refresh_files(&mut self) {
-        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>, depth: usize) {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>, folders: &mut Vec<String>, depth: usize) {
             let Ok(entries) = std::fs::read_dir(dir) else { return };
             let mut entries: Vec<_> = entries.flatten().collect();
             entries.sort_by_key(|e| e.file_name());
@@ -640,8 +814,11 @@ impl Editor {
                 }
                 let path = entry.path();
                 if path.is_dir() {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        folders.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
                     if depth < 6 {
-                        walk(&path, root, out, depth + 1);
+                        walk(&path, root, out, folders, depth + 1);
                     }
                 } else if let Ok(rel) = path.strip_prefix(root) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -649,8 +826,203 @@ impl Editor {
             }
         }
         let mut files = Vec::new();
-        walk(&self.project, &self.project, &mut files, 0);
+        let mut folders = Vec::new();
+        walk(&self.project, &self.project, &mut files, &mut folders, 0);
         self.files = files;
+        self.folders = folders;
+    }
+
+    /// A new scene in `folder`, from the project's 2D or 3D starting scene; gives back its path.
+    pub fn new_scene_in(&mut self, folder: &str) -> Option<String> {
+        let dir = self.project.join(folder);
+        let mut n = 1;
+        let path = loop {
+            let p = dir.join(if n == 1 { "New Scene.wscene".to_string() } else { format!("New Scene {n}.wscene") });
+            if !p.exists() {
+                break p;
+            }
+            n += 1;
+        };
+        let scene = if self.settings.mode == Mode::TwoD { Scene::new_2d() } else { Scene::new_3d() };
+        match save_scene(&path, &scene) {
+            Ok(()) => {
+                self.refresh_files();
+                Some(self.relative(&path))
+            }
+            Err(e) => {
+                self.log(Level::Error, e);
+                None
+            }
+        }
+    }
+
+    /// Renames or moves a file or folder, and fixes every scene that uses it.
+    pub fn rename_path(&mut self, from: &str, to: &str) {
+        if self.project.join(to).exists() {
+            self.log(Level::Error, format!("Can't rename {from}: {to} already exists"));
+            return;
+        }
+        if let Err(e) = std::fs::rename(self.project.join(from), self.project.join(to)) {
+            self.log(Level::Error, format!("Couldn't rename {from}: {e}"));
+            return;
+        }
+        let moved = |path: &str| -> Option<String> {
+            if path == from {
+                Some(to.to_string())
+            } else {
+                path.strip_prefix(&format!("{from}/")).map(|rest| format!("{to}/{rest}"))
+            }
+        };
+        let fix = |scene: &mut Scene| {
+            let mut changed = false;
+            for e in &mut scene.entities {
+                for slot in [&mut e.script, &mut e.texture] {
+                    if let Some(new) = slot.as_deref().and_then(moved) {
+                        *slot = Some(new);
+                        changed = true;
+                    }
+                }
+                if let crate::scene::Shape::Model(m) = &mut e.shape {
+                    if let Some(new) = moved(m) {
+                        *m = new;
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        };
+        //other scene files on disk
+        let open = self.relative(&self.scene_path);
+        for file in self.files_with(&["wscene"]) {
+            let file = moved(&file).unwrap_or(file);
+            if file == moved(&open).unwrap_or(open.clone()) {
+                continue;
+            }
+            let path = self.project.join(&file);
+            if let Ok(mut scene) = load_scene(&path) {
+                if fix(&mut scene) {
+                    let _ = save_scene(&path, &scene);
+                }
+            }
+        }
+        //the open scene: fix it in memory and in what's saved, so it isn't marked changed
+        fix(&mut self.scene);
+        fix(&mut self.saved);
+        fix(&mut self.last);
+        if let Some(new) = moved(&open) {
+            self.scene_path = self.project.join(new);
+        }
+        if let Some(new) = moved(&self.settings.start_scene.clone()) {
+            self.settings.start_scene = new;
+            self.save_settings();
+        }
+        if self.browser.folder == from || self.browser.folder.starts_with(&format!("{from}/")) {
+            self.browser.folder = moved(&self.browser.folder.clone()).unwrap_or_default();
+        }
+        self.browser.selected_set(to);
+        self.refresh_files();
+    }
+
+    /// A copy next to the original: "name copy.ext".
+    pub fn duplicate_path(&mut self, path: &str) {
+        let src = self.project.join(path);
+        let (stem, ext) = match crate::browser::file_name(path).rsplit_once('.') {
+            Some((s, e)) if !src.is_dir() => (s.to_string(), format!(".{e}")),
+            _ => (crate::browser::file_name(path).to_string(), String::new()),
+        };
+        let folder = crate::browser::parent(path);
+        let mut n = 1;
+        let to = loop {
+            let name = if n == 1 { format!("{stem} copy{ext}") } else { format!("{stem} copy {n}{ext}") };
+            let rel = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+            if !self.project.join(&rel).exists() {
+                break rel;
+            }
+            n += 1;
+        };
+        let result = if src.is_dir() { copy_dir(&src, &self.project.join(&to), &[]) } else { std::fs::copy(&src, self.project.join(&to)).map(drop).map_err(|e| e.to_string()) };
+        if let Err(e) = result {
+            self.log(Level::Error, format!("Couldn't copy {path}: {e}"));
+        }
+        self.refresh_files();
+    }
+
+    /// Moves a file or folder to the system's Trash / Recycle Bin.
+    pub fn trash_path(&mut self, path: &str) {
+        let full = self.project.join(path);
+        let ok = if cfg!(target_os = "macos") {
+            let script = format!("tell application \"Finder\" to delete POSIX file {:?}", full.to_string_lossy());
+            std::process::Command::new("osascript").args(["-e", &script]).output().is_ok_and(|o| o.status.success())
+        } else if cfg!(windows) {
+            let method = if full.is_dir() { "DeleteDirectory" } else { "DeleteFile" };
+            let command = format!("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::{method}('{}', 'OnlyErrorDialogs', 'SendToRecycleBin')", full.display());
+            std::process::Command::new("powershell").args(["-NoProfile", "-Command", &command]).status().is_ok_and(|s| s.success())
+        } else {
+            std::process::Command::new("gio").arg("trash").arg(&full).status().is_ok_and(|s| s.success())
+        };
+        if ok {
+            self.log(Level::Info, format!("Moved {path} to the Trash"));
+        } else {
+            self.log(Level::Error, format!("Couldn't move {path} to the Trash"));
+        }
+        self.refresh_files();
+    }
+
+    /// A file dragged from the Project panel was let go: put it where it landed.
+    fn drop_file(&mut self, engine: &Engine, regions: &Regions) {
+        let Some((path, _, moving)) = self.browser.drag.clone() else { return };
+        if engine.mouse_held(MouseButton::Left) {
+            return;
+        }
+        self.browser.drag = None;
+        if !moving {
+            return;
+        }
+        let mouse = engine.mouse_position();
+        let lower = path.to_lowercase();
+        let in_view = regions.view.contains(mouse) && self.view_tab == ViewTab::Scene;
+        let target = if regions.hierarchy.contains(mouse) {
+            self.hierarchy_hover
+        } else if in_view {
+            viewport::pick(engine, &self.scene, &self.project, &mut self.bounds, mouse, None)
+        } else {
+            return;
+        };
+        if lower.ends_with(".wscene") {
+            self.open_file(&path);
+            return;
+        }
+        let is_script = Language::of(&path).is_some();
+        let (is_texture, is_model) = (lower.ends_with(".png"), lower.ends_with(".obj"));
+        match target.and_then(|id| self.scene.get_mut(id)) {
+            Some(e) if is_script => e.script = Some(path.clone()),
+            Some(e) if is_texture => e.texture = Some(path.clone()),
+            Some(e) if is_model => e.shape = crate::scene::Shape::Model(path.clone()),
+            _ if is_texture || is_model => {
+                //a new object where it was dropped: on the ground in 3D, on the plane in 2D
+                let (origin, dir) = engine.screen_ray(mouse);
+                let plane = if self.mode() == Mode::TwoD { dir.z } else { dir.y };
+                let height = if self.mode() == Mode::TwoD { origin.z } else { origin.y };
+                let t = if plane.abs() > 1e-5 { (-height / plane).max(0.0) } else { 5.0 };
+                let at = if in_view { origin + dir * t.min(200.0) } else { Vec3::ZERO };
+                let name = crate::browser::file_name(&path).rsplit_once('.').map(|(n, _)| n).unwrap_or("Object").to_string();
+                let mut e = Entity { name, ..Default::default() };
+                if is_texture {
+                    e.shape = crate::scene::Shape::Primitive(if self.mode() == Mode::TwoD { "quad" } else { "cube" }.into());
+                    e.texture = Some(path.clone());
+                    if self.mode() == Mode::TwoD {
+                        e.material.shading = crate::scene::Shading::Unlit;
+                    }
+                } else {
+                    e.shape = crate::scene::Shape::Model(path.clone());
+                }
+                e.transform.position = at;
+                let id = self.add_entity(e);
+                self.selected = Some(id);
+            }
+            _ if is_script => self.log(Level::Warning, format!("Drop {path} on an object to give it the script")),
+            _ => {}
+        }
     }
 
     pub fn files_with(&self, extensions: &[&str]) -> Vec<String> {
@@ -660,9 +1032,14 @@ impl Editor {
             .collect()
     }
 
-    /// Writes a starter script and returns its project path.
+    /// Writes a starter script in scripts/ and returns its project path.
     pub fn new_script(&mut self, language: Language, name: &str) -> Option<String> {
-        let dir = self.project.join("scripts");
+        self.new_script_in(language, name, "scripts")
+    }
+
+    /// Writes a starter script in `folder` (relative to the project) and returns its path.
+    pub fn new_script_in(&mut self, language: Language, name: &str, folder: &str) -> Option<String> {
+        let dir = self.project.join(folder);
         let _ = std::fs::create_dir_all(&dir);
         let base: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>().to_lowercase();
         let base = if base.is_empty() || base.starts_with(|c: char| c.is_ascii_digit()) { format!("script_{base}") } else { base };
@@ -807,6 +1184,8 @@ impl Editor {
             project: self.project.clone(),
         };
         self.gizmo = None;
+        self.view_tab = ViewTab::Game;
+        self.viewport_focused = true;
         self.play = Some(Play { world, scripts: Scripts::new(rust), paused: false, step: false });
         if !self.player {
             self.log(Level::Info, "Playing");
@@ -816,15 +1195,21 @@ impl Editor {
     pub fn stop_play(&mut self) {
         self.compiling = None;
         if self.play.take().is_some() {
+            self.view_tab = ViewTab::Scene;
             self.log(Level::Info, "Stopped");
         }
     }
 
-    fn play_frame(&mut self, engine: &mut Engine, dt: f32) {
+    /// Runs the game one frame. `input`: the part of the window the game is shown in, when it
+    /// should get the keyboard and mouse (None: it gets nothing).
+    fn play_frame(&mut self, engine: &mut Engine, dt: f32, input: Option<Rect>) {
         let Some(play) = &mut self.play else { return };
         if !play.paused || play.step {
             play.step = false;
-            play.world.input = Input::read(engine);
+            play.world.input = match input {
+                Some(view) => Input::read(engine, view.min()),
+                None => Input::empty(),
+            };
             play.world.time += dt;
             play.scripts.update(&mut play.world, dt.min(0.1));
         }

@@ -28,6 +28,8 @@ pub mod theme {
 }
 
 pub const TEXT_SIZE: f32 = 13.0;
+/// How round widget corners are, in points.
+pub const RADIUS: f32 = 4.0;
 pub const ROW: f32 = 22.0;
 
 pub type Id = u64;
@@ -66,6 +68,20 @@ pub struct UiState {
     scroll: HashMap<Id, f32>,
     repeat: HashMap<i32, f32>,
     pub tooltip: Option<String>,
+    picker: Option<Picker>,
+}
+
+/// The colour picker open under a colour field.
+struct Picker {
+    id: Id,
+    anchor: Rect,
+    hsv: Vec3,
+    alpha: f32,
+    has_alpha: bool,
+    /// What's being dragged: 1 the colour square, 2 the hue bar, 3 the alpha bar.
+    drag: u8,
+    hex: String,
+    result: Option<Vec4>,
 }
 
 impl UiState {
@@ -80,7 +96,7 @@ impl UiState {
 
     /// True while a widget is being dragged or typed in.
     pub fn busy(&self) -> bool {
-        self.editing.is_some() || self.active.is_some()
+        self.editing.is_some() || self.active.is_some() || self.picker.as_ref().is_some_and(|p| p.drag != 0)
     }
 }
 
@@ -102,7 +118,7 @@ pub enum Drag {
 impl<'a> Ui<'a> {
     pub fn new(e: &'a mut Engine, s: &'a mut UiState, font: FontId) -> Self {
         let mouse = e.mouse_position();
-        let blocked = s.popup_rect.is_some_and(|r| r.contains(mouse));
+        let blocked = s.popup_rect.is_some_and(|r| r.contains(mouse)) || s.picker.as_ref().is_some_and(|p| picker_rect(p).contains(mouse) || p.drag != 0);
         s.tooltip = None;
         Ui { e, s, font, mouse, blocked }
     }
@@ -192,6 +208,15 @@ impl<'a> Ui<'a> {
         self.e.ui_rect_outline(r, 1.0, color);
     }
 
+    /// A rectangle with rounded corners.
+    pub fn round(&mut self, r: Rect, color: Vec4) {
+        self.e.ui_rounded_rect(r, RADIUS, color);
+    }
+
+    pub fn round_outline(&mut self, r: Rect, color: Vec4) {
+        self.e.ui_rounded_rect_outline(r, RADIUS, 1.0, color);
+    }
+
     pub fn line(&mut self, a: Vec2, b: Vec2, thickness: f32, color: Vec4) {
         self.e.ui_line(a, b, thickness, color);
     }
@@ -256,7 +281,7 @@ impl<'a> Ui<'a> {
         let held = self.s.active.is_some_and(|(a, _)| a == id);
         let base = color.unwrap_or(theme::BUTTON);
         let bg = if held { base * 0.8 } else if self.hover(r) { base + Vec4::new(0.06, 0.06, 0.07, 0.0) } else { base };
-        self.rect(r, bg.with_w(1.0));
+        self.round(r, bg.with_w(1.0));
         self.label_centered(r, theme::TEXT, label);
         clicked
     }
@@ -265,9 +290,9 @@ impl<'a> Ui<'a> {
     pub fn selectable(&mut self, id: Id, r: Rect, label: &str, selected: bool, indent: f32) -> bool {
         let (clicked, _) = self.interact(id, r, false);
         if selected {
-            self.rect(r, theme::ACCENT_DIM);
+            self.round(r, theme::ACCENT_DIM);
         } else if self.hover(r) {
-            self.rect(r, theme::HEADER);
+            self.round(r, theme::HEADER);
         }
         self.label(Rect::new(r.x + 6.0 + indent, r.y, r.w - 6.0 - indent, r.h), theme::TEXT, label);
         clicked
@@ -276,10 +301,12 @@ impl<'a> Ui<'a> {
     pub fn checkbox(&mut self, id: Id, r: Rect, value: &mut bool) -> bool {
         let boxr = Rect::new(r.x, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
         let (clicked, _) = self.interact(id, Rect::new(r.x, r.y, 18.0, r.h), false);
-        self.rect(boxr, if self.hover(boxr) { theme::BUTTON_HOVER } else { theme::FIELD });
-        self.outline(boxr, theme::BORDER);
+        self.round(boxr, if *value { theme::ACCENT } else if self.hover(boxr) { theme::BUTTON_HOVER } else { theme::FIELD });
         if *value {
-            self.rect(boxr.shrink(3.0), theme::ACCENT);
+            //a tick
+            let (a, b, c) = (Vec2::new(boxr.x + 3.5, boxr.y + 7.0), Vec2::new(boxr.x + 6.0, boxr.y + 10.0), Vec2::new(boxr.x + 10.5, boxr.y + 4.0));
+            self.line(a, b, 2.0, theme::TEXT);
+            self.line(b, c, 2.0, theme::TEXT);
         }
         if clicked {
             *value = !*value;
@@ -294,7 +321,7 @@ impl<'a> Ui<'a> {
             if self.pressed(r) {
                 self.start_editing(id, value.clone());
             }
-            self.rect(r, theme::FIELD);
+            self.round(r, theme::FIELD);
             self.label(Rect::new(r.x + 4.0, r.y, r.w - 8.0, r.h), theme::TEXT, value);
             return false;
         }
@@ -302,6 +329,11 @@ impl<'a> Ui<'a> {
         let changed = text != *value;
         *value = text;
         changed
+    }
+
+    /// Starts typing in the text field `id` (drawn with `text_field`), its text selected.
+    pub fn begin_typing(&mut self, id: Id, text: &str) {
+        self.start_editing(id, text.to_string());
     }
 
     fn start_editing(&mut self, id: Id, text: String) {
@@ -359,8 +391,8 @@ impl<'a> Ui<'a> {
         editing.buffer = chars.iter().collect();
         let (buffer, cursor, select_all) = (editing.buffer.clone(), editing.cursor, editing.select_all);
 
-        self.rect(r, theme::FIELD);
-        self.outline(r, theme::ACCENT);
+        self.round(r, theme::FIELD);
+        self.round_outline(r, theme::ACCENT);
         let inner = Rect::new(r.x + 4.0, r.y, r.w - 8.0, r.h);
         let before: String = chars[..cursor].iter().collect();
         let cursor_x = self.text_width(&before);
@@ -411,10 +443,10 @@ impl<'a> Ui<'a> {
             self.start_editing(id, format_number(*value));
         }
         let hot = self.hover(r) || self.s.active.is_some_and(|(a, _)| a == id);
-        self.rect(r, if hot { theme::BUTTON } else { theme::FIELD });
+        self.round(r, if hot { theme::BUTTON } else { theme::FIELD });
         let mut x = r.x + 4.0;
         if let Some((l, color)) = label {
-            self.rect(Rect::new(r.x, r.y, 2.0, r.h), color);
+            self.rect(Rect::new(r.x + 1.0, r.y + 4.0, 2.0, r.h - 8.0), color);
             x += self.text(Vec2::new(x, r.y + (r.h - TEXT_SIZE * 1.15) / 2.0), theme::TEXT_DIM, l) + 4.0;
         }
         self.label(Rect::new(x, r.y, r.x + r.w - x, r.h), theme::TEXT, &format_number(*value));
@@ -441,28 +473,140 @@ impl<'a> Ui<'a> {
             changed = v != *value;
             *value = v;
         }
-        self.rect(r, theme::FIELD);
+        self.round(r, theme::FIELD);
         let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
-        self.rect(Rect::new(r.x, r.y, r.w * t, r.h), theme::ACCENT_DIM);
+        if t > 0.0 {
+            self.round(Rect::new(r.x, r.y, (r.w * t).max(2.0 * RADIUS), r.h), theme::ACCENT_DIM);
+        }
         self.label_centered(r, theme::TEXT, &format_number(*value));
         changed
     }
 
-    /// A colour: a swatch plus R G B (A) number fields from 0 to 1 (more is allowed, for glow).
+    /// A colour: a swatch (click it for a picker) and R G B (A) fields from 0 to 255, like a
+    /// paint program. Values past 255 are allowed, to make lights and emission glow.
     pub fn color(&mut self, id: Id, r: Rect, value: &mut Vec4, alpha: bool) -> bool {
+        let mut changed = false;
+        if let Some(p) = self.s.picker.as_mut().filter(|p| p.id == id) {
+            p.anchor = r;
+            if let Some(v) = p.result.take() {
+                *value = if alpha { v } else { v.truncate().extend(value.w) };
+                changed = true;
+            }
+        }
         let (swatch, rest) = r.cut_left(r.h + 4.0);
-        self.rect(Rect::new(swatch.x, swatch.y, swatch.h, swatch.h), value.truncate().min(Vec3::ONE).extend(1.0));
-        self.outline(Rect::new(swatch.x, swatch.y, swatch.h, swatch.h), theme::BORDER);
+        let swatch = Rect::new(swatch.x, swatch.y, swatch.h, swatch.h);
+        self.round(swatch, value.truncate().min(Vec3::ONE).extend(1.0));
+        self.round_outline(swatch, theme::BORDER);
+        if self.pressed(swatch) {
+            let open = self.s.picker.as_ref().is_some_and(|p| p.id == id);
+            self.s.picker = (!open).then(|| Picker {
+                id,
+                anchor: r,
+                hsv: rgb_to_hsv(value.truncate().min(Vec3::ONE)),
+                alpha: value.w,
+                has_alpha: alpha,
+                drag: 0,
+                hex: wrath_game_engine::color::to_hex(if alpha { *value } else { value.truncate().extend(1.0) }),
+                result: None,
+            });
+        }
+        self.tooltip(swatch, "Click to pick a colour");
         let count = if alpha { 4 } else { 3 };
         let w = (rest.w - 4.0 * (count - 1) as f32) / count as f32;
         let labels = [("R", theme::RED), ("G", theme::GREEN), ("B", theme::BLUE), ("A", theme::TEXT_DIM)];
-        let mut changed = false;
         for i in 0..count {
             let field = Rect::new(rest.x + i as f32 * (w + 4.0), rest.y, w, rest.h);
-            changed |= self.number(id ^ (i as u64 + 11), field, &mut value[i], 0.005, Some(labels[i]));
-            value[i] = value[i].max(0.0);
+            let mut v = (value[i] * 255.0).round();
+            if self.number(id ^ (i as u64 + 11), field, &mut v, 0.5, Some(labels[i])) {
+                value[i] = (v.round() / 255.0).max(0.0);
+                changed = true;
+            }
         }
         changed
+    }
+
+    /// The colour picker, drawn on top by `finish`.
+    fn draw_picker(&mut self) {
+        let Some(mut p) = self.s.picker.take() else { return };
+        let r = picker_rect(&p);
+        let (square, hue_bar, alpha_bar, hex_field) = picker_parts(&p);
+        let held = self.e.mouse_held(MouseButton::Left);
+        if self.e.mouse_pressed(MouseButton::Left) {
+            p.drag = if square.contains(self.mouse) { 1 } else if hue_bar.contains(self.mouse) { 2 } else if p.has_alpha && alpha_bar.contains(self.mouse) { 3 } else { 0 };
+            let outside = !r.contains(self.mouse) && !p.anchor.contains(self.mouse);
+            if outside {
+                return;
+            }
+        }
+        if !held {
+            p.drag = 0;
+        }
+        let mut moved = false;
+        match p.drag {
+            1 => {
+                p.hsv.y = ((self.mouse.x - square.x) / square.w).clamp(0.0, 1.0);
+                p.hsv.z = 1.0 - ((self.mouse.y - square.y) / square.h).clamp(0.0, 1.0);
+                moved = true;
+            }
+            2 => {
+                p.hsv.x = ((self.mouse.x - hue_bar.x) / hue_bar.w).clamp(0.0, 1.0);
+                moved = true;
+            }
+            3 => {
+                p.alpha = ((self.mouse.x - alpha_bar.x) / alpha_bar.w).clamp(0.0, 1.0);
+                moved = true;
+            }
+            _ => {}
+        }
+        let color = hsv_to_rgb(p.hsv).extend(if p.has_alpha { p.alpha } else { 1.0 });
+        if moved {
+            p.result = Some(color);
+            p.hex = wrath_game_engine::color::to_hex(color);
+        }
+
+        self.e.ui_rounded_rect(Rect::new(r.x + 2.0, r.y + 4.0, r.w, r.h), 8.0, Vec4::new(0.0, 0.0, 0.0, 0.35));
+        self.e.ui_rounded_rect(r, 8.0, theme::HEADER);
+        self.e.ui_rounded_rect_outline(r, 8.0, 1.0, theme::BORDER);
+        let pure = hsv_to_rgb(Vec3::new(p.hsv.x, 1.0, 1.0)).extend(1.0);
+        self.e.ui_gradient_rect(square, [Vec4::ONE, pure, pure, Vec4::ONE]);
+        self.e.ui_gradient_rect(square, [Vec4::ZERO, Vec4::ZERO, Vec4::new(0.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 0.0, 0.0, 1.0)]);
+        let dot = Vec2::new(square.x + p.hsv.y * square.w, square.y + (1.0 - p.hsv.z) * square.h);
+        self.e.ui_rounded_rect_outline(Rect::new(dot.x - 5.0, dot.y - 5.0, 10.0, 10.0), 5.0, 2.0, Vec4::ONE);
+        for i in 0..6 {
+            let (a, b) = (i as f32 / 6.0, (i + 1) as f32 / 6.0);
+            let (ca, cb) = (hsv_to_rgb(Vec3::new(a, 1.0, 1.0)).extend(1.0), hsv_to_rgb(Vec3::new(b, 1.0, 1.0)).extend(1.0));
+            let seg = Rect::new(hue_bar.x + a * hue_bar.w, hue_bar.y, hue_bar.w / 6.0 + 0.5, hue_bar.h);
+            self.e.ui_gradient_rect(seg, [ca, cb, cb, ca]);
+        }
+        let hx = hue_bar.x + p.hsv.x * hue_bar.w;
+        self.rect(Rect::new(hx - 1.5, hue_bar.y - 2.0, 3.0, hue_bar.h + 4.0), Vec4::ONE);
+        if p.has_alpha {
+            let opaque = color.truncate().extend(1.0);
+            self.e.ui_gradient_rect(alpha_bar, [opaque.with_w(0.0), opaque, opaque, opaque.with_w(0.0)]);
+            self.outline(alpha_bar, theme::BORDER);
+            let ax = alpha_bar.x + p.alpha * alpha_bar.w;
+            self.rect(Rect::new(ax - 1.5, alpha_bar.y - 2.0, 3.0, alpha_bar.h + 4.0), Vec4::ONE);
+        }
+        //the hex code, which can be typed
+        let (label, field) = hex_field.cut_left(40.0);
+        self.label(label, theme::TEXT_DIM, "Hex");
+        let mut hex = p.hex.clone();
+        let blocked = std::mem::replace(&mut self.blocked, false);
+        if self.text_field(id(("picker-hex", p.id)), field, &mut hex) {
+            if let Some(c) = wrath_game_engine::color::hex(&hex) {
+                p.hsv = rgb_to_hsv(c.truncate());
+                p.alpha = c.w;
+                p.result = Some(if p.has_alpha { c } else { c.truncate().extend(1.0) });
+            }
+            p.hex = hex;
+        }
+        self.blocked = blocked;
+        let [cr, cg, cb, _] = wrath_game_engine::color::to_rgba8(color);
+        self.label(Rect::new(hex_field.x, hex_field.y + hex_field.h + 2.0, hex_field.w, ROW), theme::TEXT_DIM, &format!("rgb({cr}, {cg}, {cb})"));
+        if self.e.key_pressed(Key::ESCAPE) && !self.s.typing() {
+            return;
+        }
+        self.s.picker = Some(p);
     }
 
     /// A button that opens a list; Some(index) on the frame an option is picked.
@@ -538,15 +682,15 @@ impl<'a> Ui<'a> {
             }
             let x = popup.anchor.x.min(size.x - popup.width);
             let r = Rect::new(x, y, popup.width, h);
-            self.rect(Rect::new(r.x + 2.0, r.y + 3.0, r.w, r.h), Vec4::new(0.0, 0.0, 0.0, 0.35));
-            self.rect(r, theme::HEADER);
-            self.outline(r, theme::BORDER);
+            self.e.ui_rounded_rect(Rect::new(r.x + 2.0, r.y + 3.0, r.w, r.h), 6.0, Vec4::new(0.0, 0.0, 0.0, 0.35));
+            self.e.ui_rounded_rect(r, 6.0, theme::HEADER);
+            self.e.ui_rounded_rect_outline(r, 6.0, 1.0, theme::BORDER);
             let mut keep = true;
             for (i, option) in popup.options.iter().enumerate() {
                 let row = Rect::new(r.x + 2.0, r.y + 2.0 + i as f32 * ROW, r.w - 4.0, ROW);
                 let hovered = row.contains(self.mouse);
                 if hovered {
-                    self.rect(row, theme::ACCENT);
+                    self.round(row, theme::ACCENT);
                 }
                 self.label(Rect::new(row.x + 8.0, row.y, row.w - 8.0, row.h), theme::TEXT, option);
                 if hovered && self.e.mouse_released(MouseButton::Left) && self.s.active.is_none() {
@@ -565,13 +709,14 @@ impl<'a> Ui<'a> {
                 self.s.popup = Some(popup);
             }
         }
+        self.draw_picker();
         if let Some(tip) = self.s.tooltip.take() {
             let w = self.text_width(&tip) + 12.0;
             let size = self.e.window_size();
             let x = (self.mouse.x + 14.0).min(size.x - w);
             let r = Rect::new(x, self.mouse.y + 18.0, w, 20.0);
-            self.rect(r, theme::BG);
-            self.outline(r, theme::BORDER);
+            self.round(r, theme::BG);
+            self.round_outline(r, theme::BORDER);
             self.label(Rect::new(r.x + 4.0, r.y, r.w, r.h), theme::TEXT, &tip);
         }
     }
@@ -648,4 +793,51 @@ pub fn load_font(engine: &mut Engine) -> Result<FontId, String> {
     FONTS.iter()
         .find_map(|path| std::path::Path::new(path).exists().then(|| engine.load_font(path, 36.0).ok()).flatten())
         .ok_or_else(|| "Couldn't find a font to draw the editor with".to_string())
+}
+
+fn picker_rect(p: &Picker) -> Rect {
+    let h = if p.has_alpha { 262.0 } else { 238.0 };
+    Rect::new(p.anchor.x, p.anchor.y + p.anchor.h + 4.0, 228.0, h)
+}
+
+/// (colour square, hue bar, alpha bar, hex field)
+fn picker_parts(p: &Picker) -> (Rect, Rect, Rect, Rect) {
+    let r = picker_rect(p);
+    let square = Rect::new(r.x + 10.0, r.y + 10.0, r.w - 20.0, 140.0);
+    let hue = Rect::new(r.x + 10.0, square.y + square.h + 10.0, r.w - 20.0, 14.0);
+    let alpha = Rect::new(r.x + 10.0, hue.y + hue.h + 10.0, r.w - 20.0, 14.0);
+    let hex_y = if p.has_alpha { alpha.y + alpha.h + 8.0 } else { hue.y + hue.h + 8.0 };
+    (square, hue, alpha, Rect::new(r.x + 10.0, hex_y, r.w - 20.0, ROW))
+}
+
+pub fn hsv_to_rgb(hsv: Vec3) -> Vec3 {
+    let h = hsv.x.rem_euclid(1.0) * 6.0;
+    let c = hsv.z * hsv.y;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = hsv.z - c;
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Vec3::new(r + m, g + m, b + m)
+}
+
+pub fn rgb_to_hsv(c: Vec3) -> Vec3 {
+    let max = c.max_element();
+    let min = c.min_element();
+    let d = max - min;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if max == c.x {
+        ((c.y - c.z) / d).rem_euclid(6.0) / 6.0
+    } else if max == c.y {
+        ((c.z - c.x) / d + 2.0) / 6.0
+    } else {
+        ((c.x - c.y) / d + 4.0) / 6.0
+    };
+    Vec3::new(h, if max <= 1e-6 { 0.0 } else { d / max }, max)
 }

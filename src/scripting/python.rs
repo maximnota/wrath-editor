@@ -15,6 +15,19 @@ use crate::scene::EntityId;
 type V3 = (f32, f32, f32);
 type V4 = (f32, f32, f32, f32);
 
+fn read_color(v: &Bound<'_, PyAny>) -> PyResult<glam::Vec4> {
+    if let Ok(code) = v.extract::<String>() {
+        return wrath_game_engine::color::hex(&code).ok_or_else(|| err(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")));
+    }
+    if let Ok(c) = v.extract::<V4>() {
+        return Ok(glam::Vec4::new(c.0, c.1, c.2, c.3) / 255.0);
+    }
+    match v.extract::<V3>() {
+        Ok(c) => Ok(glam::Vec4::new(c.0, c.1, c.2, 255.0) / 255.0),
+        Err(_) => Err(err("Use a colour like (255, 128, 0) or \"#ff8000\"".into())),
+    }
+}
+
 fn gone() -> PyErr {
     PyRuntimeError::new_err("This object has been destroyed")
 }
@@ -83,20 +96,17 @@ impl Obj {
         set3(self.id, Field::Scale, v)
     }
 
+    /// (r, g, b, a) from 0 to 255, like the inspector.
     #[getter]
     fn color(&self) -> PyResult<V4> {
-        let v = super::get(self.id, Field::Color).ok_or_else(gone)?;
-        Ok((v.x, v.y, v.z, v.w))
+        let v = super::get(self.id, Field::Color).ok_or_else(gone)? * 255.0;
+        let r = |x: f32| (x * 100.0).round() / 100.0;
+        Ok((r(v.x), r(v.y), r(v.z), r(v.w)))
     }
+    /// Set with 3 or 4 numbers from 0 to 255, or a hex code like "#ff8000".
     #[setter]
     fn set_color(&self, v: &Bound<'_, PyAny>) -> PyResult<()> {
-        let c = match v.extract::<V4>() {
-            Ok(c) => glam::Vec4::new(c.0, c.1, c.2, c.3),
-            Err(_) => {
-                let c = v.extract::<V3>()?;
-                glam::Vec4::new(c.0, c.1, c.2, 1.0)
-            }
-        };
+        let c = read_color(v)?;
         if super::set(self.id, Field::Color, c) { Ok(()) } else { Err(gone()) }
     }
 
@@ -223,6 +233,18 @@ fn mouse_position() -> (f32, f32) {
 }
 
 #[pyfunction]
+fn hex(code: &str) -> PyResult<V4> {
+    let c = wrath_game_engine::color::hex(code).ok_or_else(|| err(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")))? * 255.0;
+    Ok((c.x.round(), c.y.round(), c.z.round(), c.w.round()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (r, g, b, a = 255.0))]
+fn rgb(r: f32, g: f32, b: f32, a: f32) -> V4 {
+    (r, g, b, a)
+}
+
+#[pyfunction]
 fn time() -> f32 {
     super::time()
 }
@@ -231,6 +253,8 @@ fn make_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "wrath")?;
     m.add_class::<Obj>()?;
     m.add_function(wrap_pyfunction!(log, &m)?)?;
+    m.add_function(wrap_pyfunction!(hex, &m)?)?;
+    m.add_function(wrap_pyfunction!(rgb, &m)?)?;
     m.add_function(wrap_pyfunction!(find, &m)?)?;
     m.add_function(wrap_pyfunction!(spawn, &m)?)?;
     m.add_function(wrap_pyfunction!(instantiate, &m)?)?;

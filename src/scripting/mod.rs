@@ -45,14 +45,15 @@ impl Input {
         Self { held: vec![false; 512], pressed: vec![false; 512], mouse: Vec2::ZERO, mouse_held: [false; 3], mouse_pressed: [false; 3] }
     }
 
-    pub fn read(engine: &Engine) -> Self {
+    /// This frame's keys and buttons; the mouse is measured from `origin` (the game view's corner).
+    pub fn read(engine: &Engine, origin: Vec2) -> Self {
         let held = (0..512).map(|k| engine.key_held(Key(k))).collect();
         let pressed = (0..512).map(|k| engine.key_pressed(Key(k))).collect();
         let buttons = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
         Self {
             held,
             pressed,
-            mouse: engine.mouse_position(),
+            mouse: engine.mouse_position() - origin,
             mouse_held: buttons.map(|b| engine.mouse_held(b)),
             mouse_pressed: buttons.map(|b| engine.mouse_pressed(b)),
         }

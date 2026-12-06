@@ -7,7 +7,8 @@ declare class WrathObject
 	position: vector
 	rotation: vector
 	scale: vector
-	color: { number }
+	--- 0 to 255, read as c.r / c.g / c.b / c.a (or c[1]..c[4]); set with a table or a hex code like "#ff8000"
+	color: { [number]: number, r: number, g: number, b: number, a: number } | string
 	active: boolean
 	exists: boolean
 	function overlaps(self, other: WrathObject): boolean
@@ -27,4 +28,6 @@ declare wrath: {
 	mouse_pressed: (button: string?) -> boolean,
 	mouse_position: () -> vector,
 	time: () -> number,
+	rgb: (r: number, g: number, b: number, a: number?) -> { number },
+	hex: (code: string) -> { number },
 }

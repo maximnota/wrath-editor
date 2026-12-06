@@ -1,6 +1,6 @@
 //! The editor's panels: toolbar, hierarchy, inspector, project files and console.
 
-use glam::{Vec2, Vec3, Vec4};
+use glam::{Vec2, Vec3};
 use wrath_game_engine::{MouseButton, Rect};
 
 use crate::editor::{BottomTab, Editor};
@@ -11,13 +11,47 @@ use crate::viewport::Tool;
 
 const PRIMITIVES: [&str; 8] = ["cube", "sphere", "plane", "pyramid", "quad", "circle", "triangle", "mobius"];
 
+/// How round panel corners are.
+pub const PANEL_RADIUS: f32 = 7.0;
+
+/// A rounded panel with a title bar; gives back the area under the title.
 fn panel(ui: &mut Ui, r: Rect, title: &str) -> Rect {
-    ui.rect(r, theme::PANEL);
-    let (header, body) = r.cut_top(26.0);
-    ui.rect(header, theme::HEADER);
-    ui.rect(Rect::new(r.x, r.y, r.w, 1.0), theme::BORDER);
-    ui.label(Rect::new(header.x + 8.0, header.y, header.w - 16.0, header.h), theme::TEXT, title);
+    let (header, body) = panel_frame(ui, r);
+    ui.label(Rect::new(header.x + 10.0, header.y, header.w - 20.0, header.h), theme::TEXT, title);
     body
+}
+
+/// A rounded panel with an empty title bar: (title bar, body).
+fn panel_frame(ui: &mut Ui, r: Rect) -> (Rect, Rect) {
+    ui.e.ui_rounded_rect(r, PANEL_RADIUS, theme::PANEL);
+    let (header, body) = r.cut_top(28.0);
+    ui.e.ui_rounded_rect(header, PANEL_RADIUS, theme::HEADER);
+    //square off the title bar's bottom corners
+    ui.rect(Rect::new(header.x, header.y + header.h - PANEL_RADIUS, header.w, PANEL_RADIUS), theme::HEADER);
+    (header, body)
+}
+
+/// The Scene / Game tabs over the view.
+pub fn view_tabs(ed: &mut Editor, ui: &mut Ui, r: Rect, no_camera: bool) {
+    use crate::editor::ViewTab;
+    ui.e.ui_rounded_rect(r, PANEL_RADIUS, theme::HEADER);
+    ui.rect(Rect::new(r.x, r.y + r.h - PANEL_RADIUS, r.w, PANEL_RADIUS), theme::HEADER);
+    let scene = Rect::new(r.x + 4.0, r.y + 4.0, 76.0, r.h - 6.0);
+    let game = Rect::new(scene.x + scene.w + 4.0, scene.y, 76.0, scene.h);
+    if ui.toggle(id("tab-scene"), scene, "Scene", ed.view_tab == ViewTab::Scene) {
+        ed.view_tab = ViewTab::Scene;
+    }
+    ui.tooltip(scene, "Edit the scene with the editor's camera");
+    if ui.toggle(id("tab-game"), game, "Game", ed.view_tab == ViewTab::Game) {
+        ed.view_tab = ViewTab::Game;
+    }
+    ui.tooltip(game, "See the game through the scene's camera; while playing, click it to give the game the keyboard and mouse");
+    if no_camera {
+        let msg = "No active camera in the scene: showing the editor's view";
+        ui.label(Rect::new(game.x + game.w + 12.0, r.y, r.w - 200.0, r.h), theme::YELLOW, msg);
+    } else if ed.play.is_some() && ed.view_tab == ViewTab::Game && !ed.viewport_focused {
+        ui.label(Rect::new(game.x + game.w + 12.0, r.y, r.w - 200.0, r.h), theme::TEXT_DIM, "Click the game to control it");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -59,7 +93,7 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     let _ = next(6.0);
 
     let playing = ed.play.is_some();
-    if !playing {
+    {
         for (tool, label, key) in [(Tool::View, "View", "1"), (Tool::Move, "Move", "2"), (Tool::Rotate, "Rotate", "3"), (Tool::Scale, "Scale", "4")] {
             let b = next(58.0);
             if ui.toggle(id(("tool", label)), b, label, ed.tool == tool) {
@@ -69,7 +103,7 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         }
         let _ = next(6.0);
         let b = next(76.0);
-        if ui.toggle(id("settings"), b, "Settings", ed.settings_open) {
+        if !playing && ui.toggle(id("settings"), b, "Settings", ed.settings_open) {
             ed.settings_open = !ed.settings_open;
         }
         ui.tooltip(b, "Project and scene settings: 2D or 3D, the start scene, background, lighting...");
@@ -186,10 +220,24 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         ed.add_entity(e);
     }
 
-    let tree = ed.scene.tree();
+    //rows under a collapsed one are hidden
+    let mut tree = Vec::new();
+    let mut hide_below: Option<usize> = None;
+    for (entity_id, depth) in ed.scene.tree() {
+        if hide_below.is_some_and(|d| depth > d) {
+            continue;
+        }
+        hide_below = ed.collapsed.contains(&entity_id).then_some(depth);
+        tree.push((entity_id, depth + 1));
+    }
     let scroll_id = id("hierarchy");
     let offset = ui.begin_scroll(scroll_id, body);
-    let mut row_y = body.y + 4.0 - offset;
+    //the scene itself, at the top like Unity
+    let scene_row = Rect::new(body.x + 2.0, body.y + 4.0 - offset, body.w - 4.0, ROW);
+    let scene_name = ed.scene_path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Scene".into());
+    ui.round(scene_row, theme::HEADER);
+    ui.label(Rect::new(scene_row.x + 8.0, scene_row.y, scene_row.w - 16.0, ROW), theme::TEXT, &format!("{scene_name}{}", if ed.dirty() { " *" } else { "" }));
+    let mut row_y = body.y + 4.0 + ROW - offset;
     let mut hovered_row = None;
     for (entity_id, depth) in &tree {
         let row = Rect::new(body.x + 2.0, row_y, body.w - 4.0, ROW);
@@ -202,9 +250,34 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         let kind = if e.light.is_some() { "  [light]" } else if e.camera.is_some() { "  [camera]" } else if e.script.is_some() { "  [script]" } else { "" };
         let label = format!("{}{kind}", e.name);
         let selected = ed.selected == Some(e.id);
-        if ui.selectable(id(("row", e.id)), row, &label, selected, *depth as f32 * 14.0) {
+        let indent = *depth as f32 * 14.0;
+        //the fold arrow, for rows with children
+        let has_children = ed.scene.children(Some(e.id)).next().is_some();
+        let arrow = Rect::new(row.x + indent - 10.0, row.y, 16.0, ROW);
+        let mut toggled = false;
+        if has_children && ui.pressed(arrow) {
+            let id = e.id;
+            if !ed.collapsed.remove(&id) {
+                ed.collapsed.insert(id);
+            }
+            toggled = true;
+        }
+        let Some(e) = ed.scene.get(*entity_id) else { continue };
+        if !toggled && ui.selectable(id(("row", e.id)), row, &label, selected, indent) {
             ed.selected = Some(e.id);
         }
+        if has_children {
+            let c = Vec2::new(arrow.x + 7.0, arrow.y + ROW / 2.0);
+            let color = if ui.hover(arrow) { theme::TEXT } else { theme::TEXT_DIM };
+            if ed.collapsed.contains(&e.id) {
+                ui.line(c + Vec2::new(-2.0, -4.0), c + Vec2::new(2.0, 0.0), 1.5, color);
+                ui.line(c + Vec2::new(2.0, 0.0), c + Vec2::new(-2.0, 4.0), 1.5, color);
+            } else {
+                ui.line(c + Vec2::new(-4.0, -2.0), c + Vec2::new(0.0, 2.0), 1.5, color);
+                ui.line(c + Vec2::new(0.0, 2.0), c + Vec2::new(4.0, -2.0), 1.5, color);
+            }
+        }
+        let e = ed.scene.get(*entity_id).unwrap();
         if !active {
             ui.rect(row, theme::PANEL.with_w(0.45));
         }
@@ -215,11 +288,11 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             ed.selected = Some(e.id);
             ui.open_menu(id("row-menu"), Rect::new(ui.mouse.x, ui.mouse.y, 0.0, 0.0), ["Duplicate", "Delete", "Add Child", "Unparent"].map(String::from).to_vec(), 140.0);
         }
-        if ui.pressed(row) {
+        if ui.pressed(row) && !toggled {
             ed.hierarchy_drag = Some((e.id, ui.mouse, false));
         }
     }
-    let content = tree.len() as f32 * ROW + 8.0;
+    let content = (tree.len() + 1) as f32 * ROW + 8.0;
     ui.end_scroll(scroll_id, body, content);
 
     if let Some(i) = ui.menu_result(id("row-menu")) {
@@ -249,8 +322,8 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             ui.label(Rect::new(ui.mouse.x + 12.0, ui.mouse.y, 200.0, 18.0), theme::YELLOW, &name);
             if let Some(target) = hovered_row.filter(|t| *t != dragged) {
                 let row = tree.iter().position(|(i, _)| *i == target).unwrap_or(0);
-                let ry = body.y + 4.0 - offset + row as f32 * ROW;
-                ui.outline(Rect::new(body.x + 2.0, ry, body.w - 4.0, ROW), theme::YELLOW);
+                let ry = body.y + 4.0 + ROW - offset + row as f32 * ROW;
+                ui.round_outline(Rect::new(body.x + 2.0, ry, body.w - 4.0, ROW), theme::YELLOW);
             }
         }
         if !ui.e.mouse_held(MouseButton::Left) {
@@ -264,6 +337,15 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
                 }
             }
             ed.hierarchy_drag = None;
+        }
+    }
+
+    ed.hierarchy_hover = hovered_row;
+    if let Some((_, _, true)) = &ed.browser.drag {
+        if let Some(target) = hovered_row {
+            let row = tree.iter().position(|(i, _)| *i == target).unwrap_or(0);
+            let ry = body.y + 4.0 + ROW - offset + row as f32 * ROW;
+            ui.round_outline(Rect::new(body.x + 2.0, ry, body.w - 4.0, ROW), theme::YELLOW);
         }
     }
 
@@ -653,10 +735,7 @@ fn entity_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows, selected: u64
 // ---------------------------------------------------------------------------------------------
 
 pub fn bottom(ed: &mut Editor, ui: &mut Ui, r: Rect) {
-    ui.rect(r, theme::PANEL);
-    let (header, body) = r.cut_top(26.0);
-    ui.rect(header, theme::HEADER);
-    ui.rect(Rect::new(r.x, r.y, r.w, 1.0), theme::BORDER);
+    let (header, body) = panel_frame(ui, r);
     let errors = ed.console.iter().filter(|l| l.level == Level::Error).count();
     let console_label = if errors > 0 { format!("Console ({errors})") } else { "Console".to_string() };
     if ui.toggle(id("tab-project"), Rect::new(header.x + 4.0, header.y + 3.0, 80.0, 20.0), "Project", ed.tab == BottomTab::Project) {
@@ -665,102 +744,11 @@ pub fn bottom(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     if ui.toggle(id("tab-console"), Rect::new(header.x + 88.0, header.y + 3.0, 100.0, 20.0), &console_label, ed.tab == BottomTab::Console) {
         ed.tab = BottomTab::Console;
     }
+    ed.browser_hovered = ed.tab == BottomTab::Project && r.contains(ui.mouse);
     match ed.tab {
-        BottomTab::Project => project(ed, ui, header, body),
+        BottomTab::Project => crate::browser::draw(ed, ui, header, body),
         BottomTab::Console => console(ed, ui, header, body),
     }
-}
-
-fn file_tag(file: &str) -> (&'static str, Vec4) {
-    let lower = file.to_lowercase();
-    if lower.ends_with(".py") {
-        ("PY", Vec4::new(0.35, 0.6, 0.95, 1.0))
-    } else if lower.ends_with(".luau") || lower.ends_with(".lua") {
-        ("LUAU", Vec4::new(0.3, 0.75, 0.95, 1.0))
-    } else if lower.ends_with(".rs") {
-        ("RS", Vec4::new(0.95, 0.5, 0.25, 1.0))
-    } else if lower.ends_with(".png") {
-        ("PNG", Vec4::new(0.6, 0.85, 0.4, 1.0))
-    } else if lower.ends_with(".obj") {
-        ("OBJ", Vec4::new(0.85, 0.7, 0.4, 1.0))
-    } else if lower.ends_with(".wscene") {
-        ("SCENE", Vec4::new(0.85, 0.5, 0.9, 1.0))
-    } else {
-        ("FILE", theme::TEXT_DIM)
-    }
-}
-
-fn project(ed: &mut Editor, ui: &mut Ui, header: Rect, body: Rect) {
-    let mut x = header.x + header.w - 4.0;
-    let mut button = |ui: &mut Ui, label: &str, w: f32| {
-        x -= w;
-        let r = Rect::new(x, header.y + 3.0, w, 20.0);
-        x -= 4.0;
-        ui.button(id(("project", label)), r, label)
-    };
-    if button(ui, "Open Folder", 90.0) {
-        if let Err(e) = crate::editor::open_with_system(&ed.project) {
-            ed.log(Level::Error, e);
-        }
-    }
-    if button(ui, "Refresh", 64.0) {
-        ed.refresh_files();
-    }
-    if button(ui, "+ Rust", 60.0) {
-        ed.new_script(Language::Rust, "script");
-    }
-    if button(ui, "+ Luau", 60.0) {
-        ed.new_script(Language::Luau, "script");
-    }
-    if button(ui, "+ Python", 70.0) {
-        ed.new_script(Language::Python, "script");
-    }
-
-    let scroll_id = id("files");
-    let offset = ui.begin_scroll(scroll_id, body);
-    let files = ed.files.clone();
-    let columns = ((body.w - 8.0) / 260.0).floor().max(1.0) as usize;
-    let col_w = (body.w - 8.0) / columns as f32;
-    let current_scene = ed.relative(&ed.scene_path);
-    for (i, file) in files.iter().enumerate() {
-        let (col, row) = (i % columns, i / columns);
-        let r = Rect::new(body.x + 4.0 + col as f32 * col_w, body.y + 4.0 + row as f32 * ROW - offset, col_w - 4.0, ROW);
-        if r.y + r.h < body.y || r.y > body.y + body.h {
-            continue;
-        }
-        let selected = ed.selected_file.as_deref() == Some(file.as_str()) || *file == current_scene;
-        if ui.selectable(id(("file", file)), r, "", selected, 0.0) {
-            ed.selected_file = Some(file.clone());
-        }
-        let (tag, color) = file_tag(file);
-        let tag_r = Rect::new(r.x + 4.0, r.y + 3.0, 44.0, r.h - 6.0);
-        ui.rect(tag_r, color.with_w(0.25));
-        ui.label_centered(tag_r, color, tag);
-        ui.label(Rect::new(r.x + 54.0, r.y, r.w - 56.0, r.h), theme::TEXT, file);
-        if ui.hover(r) && ui.e.mouse_double_clicked() {
-            open_or_assign(ed, file);
-        }
-        ui.tooltip(r, "Double-click: open a scene or script; give a selected object this texture/model");
-    }
-    let rows = files.len().div_ceil(columns);
-    ui.end_scroll(scroll_id, body, rows as f32 * ROW + 8.0);
-}
-
-fn open_or_assign(ed: &mut Editor, file: &str) {
-    let lower = file.to_lowercase();
-    if lower.ends_with(".png") || lower.ends_with(".obj") {
-        let Some(e) = ed.selected.and_then(|s| ed.scene.get_mut(s)) else {
-            ed.log(Level::Warning, format!("Select an object first to give it {file}"));
-            return;
-        };
-        if lower.ends_with(".png") {
-            e.texture = Some(file.to_string());
-        } else {
-            e.shape = Shape::Model(file.to_string());
-        }
-        return;
-    }
-    ed.open_file(file);
 }
 
 fn console(ed: &mut Editor, ui: &mut Ui, header: Rect, body: Rect) {
@@ -796,26 +784,6 @@ fn console(ed: &mut Editor, ui: &mut Ui, header: Rect, body: Rect) {
 // ---------------------------------------------------------------------------------------------
 // While playing
 // ---------------------------------------------------------------------------------------------
-
-/// The last few console lines over the game, so script output can be seen while playing.
-pub fn play_overlay(ed: &mut Editor, ui: &mut Ui, viewport: Rect) {
-    let recent: Vec<_> = ed.console.iter().rev().take(6).cloned().collect();
-    if recent.is_empty() {
-        return;
-    }
-    let h = recent.len() as f32 * 17.0 + 8.0;
-    let r = Rect::new(viewport.x + 8.0, viewport.y + viewport.h - h - 8.0, (viewport.w * 0.6).min(700.0), h);
-    ui.rect(r, Vec4::new(0.0, 0.0, 0.0, 0.45));
-    for (i, l) in recent.iter().rev().enumerate() {
-        let color = match l.level {
-            Level::Info => theme::TEXT,
-            Level::Warning => theme::YELLOW,
-            Level::Error => theme::RED,
-        };
-        let line = l.text.lines().last().unwrap_or("");
-        ui.label(Rect::new(r.x + 6.0, r.y + 4.0 + i as f32 * 17.0, r.w - 12.0, 17.0), color, line);
-    }
-}
 
 /// "Save changes?" before leaving the project.
 pub fn confirm_close(ed: &mut Editor, ui: &mut Ui, window: Rect) {

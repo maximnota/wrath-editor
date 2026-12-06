@@ -38,6 +38,37 @@ fn read3(value: Value) -> mlua::Result<Vec4> {
     }
 }
 
+fn color_table(lua: &Lua, c: Vec4) -> mlua::Result<Table> {
+    let v = (c * 255.0).to_array().map(|v| (v * 100.0).round() / 100.0);
+    //readable as c[1] or c.r
+    let t = lua.create_sequence_from(v)?;
+    for (key, value) in ["r", "g", "b", "a"].into_iter().zip(v) {
+        t.set(key, value)?;
+    }
+    Ok(t)
+}
+
+/// A colour from a table of 0-255 numbers ({255, 128, 0} or {r = 255, g = 128, b = 0}, alpha
+/// 255 if left out) or a hex code string.
+fn read_color(v: Value) -> mlua::Result<Vec4> {
+    match v {
+        Value::String(code) => {
+            let code = code.to_str()?.to_string();
+            wrath_game_engine::color::hex(&code).ok_or_else(|| fail(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")))
+        }
+        Value::Table(t) => {
+            let n = |i: usize, k: &str| -> mlua::Result<Option<f32>> {
+                Ok(t.get::<Option<f32>>(i)?.or(t.get::<Option<f32>>(k)?))
+            };
+            let (Some(r), Some(g), Some(b)) = (n(1, "r")?, n(2, "g")?, n(3, "b")?) else {
+                return Err(fail("A colour needs red, green and blue: {255, 128, 0}"));
+            };
+            Ok(Vec4::new(r, g, b, n(4, "a")?.unwrap_or(255.0)) / 255.0)
+        }
+        _ => Err(fail("Use a colour like {255, 128, 0} or \"#ff8000\"")),
+    }
+}
+
 fn get(o: Obj, field: Field) -> mlua::Result<Vec4> {
     super::get(o.0, field).ok_or_else(|| fail("This object has been destroyed"))
 }
@@ -58,11 +89,9 @@ impl UserData for Obj {
             fields.add_field_method_get(name, move |_, o| Ok(vector(get(*o, field)?)));
             fields.add_field_method_set(name, move |_, o, v: Value| set(*o, field, read3(v)?));
         }
-        fields.add_field_method_get("color", |lua, o| lua.create_sequence_from(get(*o, Field::Color)?.to_array()));
-        fields.add_field_method_set("color", |_, o, t: Table| {
-            let a = t.get::<Option<f32>>(4)?.unwrap_or(1.0);
-            set(*o, Field::Color, Vec4::new(t.get(1)?, t.get(2)?, t.get(3)?, a))
-        });
+        //0-255, like the inspector: {r, g, b, a}; set with a table or a hex code ("#ff8000")
+        fields.add_field_method_get("color", |lua, o| color_table(lua, get(*o, Field::Color)?));
+        fields.add_field_method_set("color", |_, o, v: Value| set(*o, Field::Color, read_color(v)?));
         fields.add_field_method_get("active", |_, o| Ok(get(*o, Field::Active)?.x != 0.0));
         fields.add_field_method_set("active", |_, o, v: bool| set(*o, Field::Active, Vec4::splat(if v { 1.0 } else { 0.0 })));
         fields.add_field_method_get("exists", |_, o| Ok(super::exists(o.0)));
@@ -131,6 +160,8 @@ impl Luau {
             Ok(Value::Vector(mlua::Vector::new(p.x, p.y, 0.0)))
         })?)?;
         f(lua, &wrath, "time", lua.create_function(|_, ()| Ok(super::time()))?)?;
+        f(lua, &wrath, "rgb", lua.create_function(|lua, (r, g, b, a): (f32, f32, f32, Option<f32>)| lua.create_sequence_from([r, g, b, a.unwrap_or(255.0)]))?)?;
+        f(lua, &wrath, "hex", lua.create_function(|lua, code: String| color_table(lua, read_color(Value::String(lua.create_string(&code)?))?))?)?;
         lua.globals().set("wrath", wrath)?;
         lua.globals().set("print", lua.create_function(|_, values: Variadic<Value>| {
             super::log(Level::Info, to_text(&values));
