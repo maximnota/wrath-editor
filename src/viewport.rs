@@ -213,7 +213,7 @@ pub fn pick(engine: &Engine, scene: &Scene, project: &Path, cache: &mut HashMap<
     meshes.sort_by(|a, b| a.0.total_cmp(&b.0));
     hits.extend(meshes.first().map(|m| m.1));
     for e in &scene.entities {
-        if e.shape == Shape::None {
+        if has_icon(e, selected) {
             let at = scene.world_matrix(e.id).w_axis.truncate();
             if engine.world_to_screen(at).is_some_and(|screen| (screen - point).length() < 12.0) {
                 hits.push(e.id);
@@ -498,10 +498,17 @@ pub fn draw_selection(ui: &mut Ui, scene: &Scene, project: &Path, cache: &mut Ha
     }
 }
 
+/// Whether an entity gets a marker in the view (and can be clicked by it). A Roblox place has
+/// thousands of shapeless instances (models, folders, keyframes, textures...) sitting on its parts:
+/// like Studio, only its lights and cameras get one, or whichever is selected.
+fn has_icon(e: &crate::scene::Entity, selected: Option<EntityId>) -> bool {
+    e.shape == Shape::None && (e.roblox.is_none() || e.light.is_some() || e.camera.is_some() || selected == Some(e.id))
+}
+
 /// Little markers for lights and cameras (and empty objects), which have nothing to see otherwise.
 pub fn draw_icons(ui: &mut Ui, scene: &Scene, selected: Option<EntityId>) {
     for e in &scene.entities {
-        if e.shape != Shape::None {
+        if !has_icon(e, selected) {
             continue;
         }
         let world = scene.world_matrix(e.id);

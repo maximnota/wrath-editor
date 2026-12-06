@@ -1,0 +1,94 @@
+//! Roblox's fonts for GUI text. A Roblox font is a family ("rbxasset://fonts/families/FredokaOne.json")
+//! and a weight; the font files come with Roblox Studio. The ones a game uses are copied into its
+//! project (Roblox/Fonts), so it has them without Studio. Gotham, which Roblox no longer ships,
+//! becomes Montserrat, as it does in Roblox.
+use std::path::{Path, PathBuf};
+
+const FONTS_DIR: &str = "Roblox/Fonts";
+
+/// The font file names (newest Roblox names first) that can stand for this family and weight.
+fn candidates(family: &str, weight: u16, italic: bool) -> Vec<String> {
+    let name = family
+        .trim_start_matches("rbxasset://fonts/families/")
+        .trim_end_matches(".json");
+    //Enum.Font names (Font.fromEnum) carry their weight in the name: GothamBold, SourceSansSemibold...
+    let (base, weight) = [("Black", 900), ("ExtraBold", 800), ("Bold", 700), ("Semibold", 600), ("SemiBold", 600), ("Medium", 500), ("Light", 300)]
+        .iter()
+        .find_map(|(suffix, w)| name.strip_suffix(suffix).filter(|b| !b.is_empty()).map(|b| (b, (*w).max(weight))))
+        .unwrap_or((name, weight));
+    let family = match base {
+        "Gotham" | "GothamSSm" | "BuilderSans" | "BuilderExtended" | "Montserrat" => "Montserrat",
+        "SourceSans" | "SourceSansPro" | "Legacy" | "Fantasy" | "Garamond" | "Antique" | "Code" => "SourceSansPro",
+        "Arial" | "LegacyArial" | "Arimo" | "LegacyArimo" => "Arimo",
+        "Cartoon" | "ComicNeueAngular" | "ComicNeue" => "ComicNeue-Angular",
+        "Highway" | "HighwayGothic" => "HWYGOTH",
+        "SciFi" | "Zekton" => "zekton_rg",
+        "Arcade" | "PressStart2P" => "PressStart2P",
+        "Roboto" | "RobotoCondensed" | "RobotoMono" => base,
+        other => other,
+    };
+    let styles: &[&str] = match (family, weight, italic) {
+        ("Montserrat", 800..=1000, _) => &["Black", "Bold"],
+        ("Montserrat", 600..=799, _) => &["Bold"],
+        ("Montserrat", 500..=599, _) => &["Medium", "Regular"],
+        ("SourceSansPro", _, true) => &["It", "Regular"],
+        ("SourceSansPro", 600..=699, _) => &["Semibold", "Bold"],
+        ("SourceSansPro", 700..=1000, _) => &["Bold"],
+        ("SourceSansPro", 0..=350, _) => &["Light", "Regular"],
+        (_, _, true) => &["Italic", "Regular"],
+        (_, 600..=1000, _) => &["Bold", "Regular"],
+        _ => &["Regular"],
+    };
+    let mut out: Vec<String> = styles.iter().flat_map(|s| [format!("{family}-{s}.ttf"), format!("{family}-{s}.otf")]).collect();
+    out.push(format!("{family}.ttf"));
+    out.push(format!("{family}-Bold.ttf")); //ComicNeue-Angular comes only bold
+    out
+}
+
+/// Roblox Studio's font folder on this computer, if Studio is installed.
+fn studio_fonts() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut dirs = vec![
+        PathBuf::from("/Applications/RobloxStudio.app/Contents/Resources/content/fonts"),
+        home.join("Applications/RobloxStudio.app/Contents/Resources/content/fonts"),
+    ];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if let Ok(versions) = std::fs::read_dir(Path::new(&local).join("Roblox").join("Versions")) {
+            dirs.extend(versions.flatten().map(|v| v.path().join("content").join("fonts")));
+        }
+    }
+    dirs.into_iter().find(|d| d.is_dir())
+}
+
+/// The font file for a Roblox font: the project's copy, else Studio's (copied into the project
+/// then, when there is one). None: use the default font.
+pub fn resolve(project: &Path, family: &str, weight: u16, italic: bool) -> Option<PathBuf> {
+    let names = candidates(family, weight, italic);
+    if let Some(found) = names.iter().map(|n| project.join(FONTS_DIR).join(n)).find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let studio = studio_fonts()?;
+    let (name, source) = names.iter().map(|n| (n, studio.join(n))).find(|(_, p)| p.is_file())?;
+    let copy = project.join(FONTS_DIR).join(name);
+    let copied = std::fs::create_dir_all(copy.parent()?).and_then(|_| std::fs::copy(&source, &copy));
+    Some(if copied.is_ok() { copy } else { source })
+}
+
+/// Copies a family's font into the project, if Studio has it (at import).
+#[cfg_attr(not(feature = "roblox-import"), allow(dead_code))]
+pub fn copy_into(project: &Path, family: &str, weight: u16) {
+    let _ = resolve(project, family, weight, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidates;
+
+    #[test]
+    fn names() {
+        assert_eq!(candidates("rbxasset://fonts/families/FredokaOne.json", 400, false)[0], "FredokaOne-Regular.ttf");
+        assert_eq!(candidates("rbxasset://fonts/families/GothamSSm.json", 700, false)[0], "Montserrat-Bold.ttf");
+        assert_eq!(candidates("GothamBlack", 400, false)[0], "Montserrat-Black.ttf");
+        assert_eq!(candidates("SourceSansSemibold", 400, false)[0], "SourceSansPro-Semibold.ttf");
+    }
+}

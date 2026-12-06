@@ -333,6 +333,11 @@ impl<'a> Ui<'a> {
         changed
     }
 
+    /// Whether the text field `id` is being typed in.
+    pub fn is_editing(&self, id: Id) -> bool {
+        self.s.editing.as_ref().is_some_and(|e| e.id == id)
+    }
+
     /// Starts typing in the text field `id` (drawn with `text_field`), its text selected.
     pub fn begin_typing(&mut self, id: Id, text: &str) {
         self.start_editing(id, text.to_string());
@@ -349,7 +354,16 @@ impl<'a> Ui<'a> {
         let clicked_away = self.e.mouse_pressed(MouseButton::Left) && !r.contains(self.mouse);
         let commit = self.e.key_pressed(Key::RETURN) || self.e.key_pressed(Key::KP_ENTER) || self.e.key_pressed(Key::TAB) || clicked_away;
         let cancel = self.e.key_pressed(Key::ESCAPE);
-        let typed = self.e.typed_text().to_string();
+        let mut typed = self.e.typed_text().to_string();
+        //paste (one line of it) and copy, with Cmd on a Mac and Ctrl elsewhere
+        if self.modifier() && self.e.key_pressed(Key::V) {
+            let pasted = self.e.clipboard_text();
+            typed.push_str(pasted.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""));
+        }
+        if self.modifier() && self.e.key_pressed(Key::C) {
+            let buffer = self.s.editing.as_ref().map(|e| e.buffer.clone()).unwrap_or_default();
+            self.e.set_clipboard_text(&buffer);
+        }
         let (left, right, home, end) = (self.key_repeat(Key::LEFT), self.key_repeat(Key::RIGHT), self.e.key_pressed(Key::HOME), self.e.key_pressed(Key::END));
         let (back, delete) = (self.key_repeat(Key::BACKSPACE), self.key_repeat(Key::DELETE));
         let select_all_key = self.modifier() && self.e.key_pressed(Key::A);
@@ -793,9 +807,16 @@ pub fn load_font(engine: &mut Engine) -> Result<FontId, String> {
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     ];
-    FONTS.iter()
-        .find_map(|path| std::path::Path::new(path).exists().then(|| engine.load_font(path, 36.0).ok()).flatten())
-        .ok_or_else(|| "Couldn't find a font to draw the editor with".to_string())
+    //where there's no system font (a browser, a bare Linux), DejaVu Sans, which is built in
+    //(free to share and embed: assets/fonts/LICENSE_DEJAVU.txt)
+    const BUILT_IN: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+    let system = if cfg!(target_os = "emscripten") { None } else {
+        FONTS.iter().find_map(|path| std::path::Path::new(path).exists().then(|| engine.load_font(path, 36.0).ok()).flatten())
+    };
+    match system {
+        Some(font) => Ok(font),
+        None => engine.add_font(BUILT_IN, 36.0),
+    }
 }
 
 fn picker_rect(p: &Picker) -> Rect {

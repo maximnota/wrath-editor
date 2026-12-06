@@ -364,8 +364,12 @@ fn run(job: &Job, send: &Sender<Message>) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(&job.folder).map_err(|e| format!("Couldn't make {}: {e}", job.folder.display()))?;
 
-    //the player
-    let (player, extras) = if host {
+    //the player: built small and fast with no editor extras, unless the game needs this
+    //editor's Python (or the editor's source isn't here to build from)
+    let (player, extras) = if host && (job.uses_python || source_dir().is_none()) {
+        if cfg!(debug_assertions) {
+            say("This editor is a debug build, so the game will be big and slow; export from a release build (cargo run --release) for a proper one.".into());
+        }
         (std::env::current_exe().map_err(|e| e.to_string())?, Vec::new())
     } else {
         build_player(job.platform, &say)?
@@ -485,7 +489,7 @@ fn build_player(platform: Platform, say: &dyn Fn(String)) -> Result<(PathBuf, Ve
     let build = |say: &dyn Fn(String)| -> Result<String, String> {
         run_command(
             cross_cargo(platform, &source, say)?
-                .args(["build", "--release", "--no-default-features", "--target", platform.target(), "--target-dir"])
+                .args(["build", "--profile", PROFILE, "--no-default-features", "--target", platform.target(), "--target-dir"])
                 .arg(&target_dir),
         )
     };
@@ -494,7 +498,7 @@ fn build_player(platform: Platform, say: &dyn Fn(String)) -> Result<(PathBuf, Ve
             return Err(e);
         }
         //first Windows build: SDL is built now, so give it the name fermium looks for and go again
-        let built = std::fs::read_dir(target_dir.join(platform.target()).join("release").join("build"))
+        let built = std::fs::read_dir(target_dir.join(platform.target()).join(PROFILE).join("build"))
             .map_err(|e| e.to_string())?
             .flatten()
             .map(|d| d.path().join("out").join("lib").join("libSDL2.a"))
@@ -505,7 +509,7 @@ fn build_player(platform: Platform, say: &dyn Fn(String)) -> Result<(PathBuf, Ve
         build(say)?;
     }
     let exe = if platform == Platform::Windows { "wrath-editor.exe" } else { "wrath-editor" };
-    let player = target_dir.join(platform.target()).join("release").join(exe);
+    let player = target_dir.join(platform.target()).join(PROFILE).join(exe);
     let extras = if platform == Platform::Windows { mingw_dlls()? } else { Vec::new() };
     Ok((player, extras))
 }
@@ -565,7 +569,7 @@ fn build_in_docker(source: &Path, say: &dyn Fn(String)) -> Result<PathBuf, Strin
     docker_run(
         &docker,
         &[(parent.to_path_buf(), "/src"), (out.clone(), "/out")],
-        &format!("set -e; cd '/src/{name}'; CARGO_TARGET_DIR=/out/target cargo build --release --no-default-features; cp /out/target/release/wrath-editor /out/wrath-player"),
+        &format!("set -e; cd '/src/{name}'; CARGO_TARGET_DIR=/out/target cargo build --profile player --no-default-features; cp /out/target/player/wrath-editor /out/wrath-player"),
     )?;
     Ok(out.join("wrath-player"))
 }
@@ -601,7 +605,7 @@ fn build_web_player(say: &dyn Fn(String)) -> Result<(PathBuf, PathBuf), String> 
     }
     let target_dir = players_dir().join("target");
     let mut command = cross_cargo(Platform::Web, &source, say)?;
-    command.args(["build", "--release", "--no-default-features", "--target", Platform::Web.target(), "--target-dir"]).arg(&target_dir);
+    command.args(["build", "--profile", PROFILE, "--no-default-features", "--target", Platform::Web.target(), "--target-dir"]).arg(&target_dir);
     let path = std::env::join_paths(std::iter::once(fake).chain(search_path())).unwrap_or_default();
     let output = command.env("PATH", path).output().map_err(|e| format!("Couldn't run cargo: {e}"))?;
     if !output.status.success() {
@@ -609,8 +613,11 @@ fn build_web_player(say: &dyn Fn(String)) -> Result<(PathBuf, PathBuf), String> 
         let errors: Vec<&str> = text.lines().filter(|l| l.contains("error")).take(12).collect();
         return Err(if errors.is_empty() { text.lines().rev().take(12).collect::<Vec<_>>().join("\n") } else { errors.join("\n") });
     }
-    let out = target_dir.join(Platform::Web.target()).join("release");
-    Ok((out.join("wrath-editor.js"), out.join("wrath-editor.wasm")))
+    let out = target_dir.join(Platform::Web.target()).join(PROFILE);
+    //newer Emscripten names the .wasm after the crate (wrath_editor), older after the binary
+    let wasm = ["wrath_editor.wasm", "wrath-editor.wasm"].iter().map(|n| out.join(n)).find(|p| p.is_file())
+        .ok_or_else(|| format!("The web build made no .wasm file in {}", out.display()))?;
+    Ok((out.join("wrath-editor.js"), wasm))
 }
 
 const WEB_PAGE: &str = r#"<!DOCTYPE html>
@@ -630,17 +637,26 @@ const WEB_PAGE: &str = r#"<!DOCTYPE html>
 <canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
 <div id="status">Loading {name}...</div>
 <script>
-  var status = document.getElementById("status");
+  //not "status": that's the browser's own window.status, which is always text
+  var status_box = document.getElementById("status");
   var canvas = document.getElementById("canvas");
   canvas.addEventListener("click", function () { canvas.focus(); });
   var Module = {
     canvas: canvas,
     print: function (text) { console.log(text); },
     printErr: function (text) { console.error(text); },
-    setStatus: function (text) { status.textContent = text; status.style.display = text ? "flex" : "none"; },
+    setStatus: function (text) { if (Module.stuck) return; status_box.textContent = text; status_box.style.display = text ? "flex" : "none"; },
     monitorRunDependencies: function (left) { if (left === 0) Module.setStatus(""); },
   };
   window.onerror = function () { Module.setStatus("Something went wrong; see the browser's console."); };
+  //browsers won't load a game's files from a page opened straight from the disk
+  if (location.protocol === "file:") {
+    Module.setStatus("Browsers can't run a web game opened as a file. In Wrath's Export window press "
+      + "Play in Browser, or upload this folder to a website (itch.io, GitHub Pages...).");
+    status_box.style.padding = "0 15%";
+    status_box.style.textAlign = "center";
+    Module.stuck = true; //keep this message up when loading then fails
+  }
 </script>
 <script src="game.data.js"></script>
 <script src="game.js"></script>
@@ -656,9 +672,11 @@ fn package_web(job: &Job, js: &Path, wasm: &Path) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     //the loader looks for the .wasm by the name the .js was built with
-    let script = std::fs::read_to_string(js).map_err(|e| e.to_string())?.replace("wrath-editor.wasm", "game.wasm");
+    let script = std::fs::read_to_string(js).map_err(|e| format!("Couldn't read {}: {e}", js.display()))?
+        .replace("wrath-editor.wasm", "game.wasm")
+        .replace("wrath_editor.wasm", "game.wasm");
     std::fs::write(out.join("game.js"), script).map_err(|e| e.to_string())?;
-    std::fs::copy(wasm, out.join("game.wasm")).map_err(|e| e.to_string())?;
+    std::fs::copy(wasm, out.join("game.wasm")).map_err(|e| format!("Couldn't copy {}: {e}", wasm.display()))?;
     std::fs::write(out.join("index.html"), WEB_PAGE.replace("{name}", &job.name)).map_err(|e| e.to_string())?;
 
     //what goes in the game's file system: the project, without editor files
@@ -672,6 +690,7 @@ fn package_web(job: &Job, js: &Path, wasm: &Path) -> Result<PathBuf, String> {
     }
     let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
     crate::editor::copy_dir(&job.project, &stage, &skip)?;
+    slim(&stage)?;
     std::fs::write(stage.join("game.json"), format!("{{\"scene\": {:?}}}", job.start_scene)).map_err(|e| e.to_string())?;
     let emscripten = emscripten_dir().ok_or("Emscripten isn't installed")?;
     let python = find_tool("python3").ok_or("Packing the web game needs python3")?;
@@ -785,6 +804,7 @@ fn package(job: &Job, player: &Path, extras: &[PathBuf], scripts: Option<&Path>)
     }
     let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
     crate::editor::copy_dir(&job.project, &data_dir, &skip)?;
+    slim(&data_dir)?;
     std::fs::write(data_dir.join("game.json"), format!("{{\"scene\": {:?}}}", job.start_scene)).map_err(|e| e.to_string())?;
     if let Some(lib) = scripts {
         let prebuilt = data_dir.join(".wrath").join("prebuilt");
@@ -804,6 +824,33 @@ fn package(job: &Job, player: &Path, extras: &[PathBuf], scripts: Option<&Path>)
         let _ = std::fs::set_permissions(bin_dir.join(&exe), std::fs::Permissions::from_mode(0o755));
     }
     Ok(out)
+}
+
+/// The cargo profile players are built with (see Cargo.toml).
+const PROFILE: &str = "player";
+
+/// Takes out what a game doesn't need from its copy of the project: imported Roblox place files,
+/// and the spacing in scenes (they're written out readably for the editor; JSON doesn't need it).
+fn slim(dir: &Path) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if path.is_dir() {
+            slim(&path)?;
+        } else if ext == "rbxl" || ext == "rbxlx" {
+            std::fs::remove_file(&path).map_err(|e| format!("Couldn't leave out {}: {e}", path.display()))?;
+        } else if ext == "wscene" {
+            let compact = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| serde_json::to_string(&v).ok());
+            if let Some(text) = compact {
+                std::fs::write(&path, text).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs an export to the end, for the `export` test command.

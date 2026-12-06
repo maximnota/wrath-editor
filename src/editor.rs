@@ -101,6 +101,8 @@ pub struct Play {
     pub scripts: Scripts,
     pub paused: bool,
     pub step: bool,
+    /// Imported Roblox places get a player character.
+    pub character: Option<crate::character::Character>,
 }
 
 pub struct Editor {
@@ -142,6 +144,16 @@ pub struct Editor {
     pub confirm_close: bool,
     /// The Settings window is showing.
     pub settings_open: bool,
+    /// See `dirty`.
+    dirty: bool,
+    /// Frames left to look for an edit to make an undo step of (see `track_undo`).
+    undo_check: u8,
+    /// The user's Roblox Open Cloud API key (kept in ~/.wrath, not in the project), and what its
+    /// field in Settings shows.
+    pub roblox_key: Option<String>,
+    pub roblox_key_field: String,
+    /// The Lighting row at the top of the Hierarchy is selected (when no object is).
+    pub lighting_selected: bool,
     pub export: crate::export::ExportWindow,
     pub layout: Layout,
     /// Which panel edge is being dragged: 1 hierarchy, 2 inspector, 3 project.
@@ -156,6 +168,12 @@ pub struct Editor {
     pub browser_hovered: bool,
     /// Hierarchy rows whose children are hidden.
     pub collapsed: std::collections::HashSet<EntityId>,
+    /// File → Import Roblox Place is waiting for the system's file window.
+    pub importing: Option<Receiver<Option<PathBuf>>>,
+    /// The game's character has the mouse hidden for turning the camera.
+    game_mouse_locked: bool,
+    /// Fonts and images for Roblox GUIs, kept between plays.
+    gui: crate::gui::Gui,
 }
 
 impl Editor {
@@ -183,6 +201,9 @@ impl Editor {
             tab: BottomTab::Project,
             play: None,
             compiling: None,
+            importing: None,
+            game_mouse_locked: false,
+            gui: Default::default(),
             files: Vec::new(),
             files_checked: -10.0,
             bounds: HashMap::new(),
@@ -197,6 +218,14 @@ impl Editor {
             hub: None,
             confirm_close: false,
             settings_open: false,
+            dirty: false,
+            undo_check: 0,
+            #[cfg(feature = "roblox-import")]
+            roblox_key: crate::roblox_assets::api_key(),
+            #[cfg(not(feature = "roblox-import"))]
+            roblox_key: None,
+            roblox_key_field: String::new(),
+            lighting_selected: false,
             export: Default::default(),
             layout: Layout::load(),
             splitter: 0,
@@ -261,7 +290,7 @@ impl Editor {
 
     /// Back to the start screen, asking about unsaved changes first.
     pub fn close_project(&mut self) {
-        if self.dirty() && !self.confirm_close {
+        if self.has_unsaved_changes() && !self.confirm_close {
             self.confirm_close = true;
             return;
         }
@@ -271,6 +300,7 @@ impl Editor {
         self.scene = Scene::default();
         self.saved = self.scene.clone();
         self.last = self.scene.clone();
+        self.dirty = false;
         self.undo.clear();
         self.redo.clear();
         self.selected = None;
@@ -312,7 +342,14 @@ impl Editor {
         }
     }
 
+    /// Whether the scene has unsaved changes, as of the last edit: for showing. Comparing the
+    /// whole scene is slow in big ones, so it's only redone when something might have changed.
     pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Whether the scene has unsaved changes, checked properly: before throwing a scene away.
+    pub fn has_unsaved_changes(&self) -> bool {
         self.scene != self.saved
     }
 
@@ -326,6 +363,8 @@ impl Editor {
                 let scene = play.world.scene.clone();
                 self.sync.apply(engine, &self.project, &scene);
                 self.flush_sync_errors();
+                let window = engine.window_size();
+                self.draw_gui(engine, Rect::new(0.0, 0.0, window.x, window.y));
             }
             return;
         }
@@ -338,6 +377,7 @@ impl Editor {
             self.files_checked = engine.time();
         }
         self.poll_compile(engine);
+        self.poll_import(engine);
 
         let window = engine.window_size();
         let full = Rect::new(0.0, 0.0, window.x, window.y);
@@ -354,9 +394,16 @@ impl Editor {
             self.viewport_focused = hovering && self.ui.popup.is_none();
         }
         if self.play.is_some() {
+            //Escape gives the mouse back (first person keeps it hidden); click the game to carry on
+            if self.view_tab == ViewTab::Game && self.game_mouse_locked && engine.key_pressed(Key::ESCAPE) {
+                self.viewport_focused = false;
+            }
             //the game only gets the keyboard and mouse while its view is the one being used
             let input = self.view_tab == ViewTab::Game && self.viewport_focused && !modal;
             self.play_frame(engine, dt, input.then_some(view));
+        } else if self.game_mouse_locked {
+            engine.set_mouse_locked(false);
+            self.game_mouse_locked = false;
         }
 
         //move the camera before drawing the overlay, which projects with it
@@ -386,15 +433,13 @@ impl Editor {
 
         //make the engine show the right scene, from the right camera
         let shown = match &self.play {
-            Some(play) => play.world.scene.clone(),
-            None => self.scene.clone(),
+            Some(play) => &play.world.scene,
+            None => &self.scene,
         };
-        self.sync.apply(engine, &self.project, &shown);
-        self.flush_sync_errors();
-        self.show_grid(engine);
+        self.sync.apply(engine, &self.project, shown);
         let game_camera = shown.entities.iter().find(|e| e.camera.is_some() && shown.active_in_hierarchy(e.id));
         match (self.view_tab, game_camera) {
-            (ViewTab::Game, Some(camera)) => sync::apply_camera(engine, &shown, camera),
+            (ViewTab::Game, Some(camera)) => sync::apply_camera(engine, shown, camera),
             _ => {
                 let cam = match mode {
                     Mode::ThreeD => &self.camera,
@@ -404,6 +449,11 @@ impl Editor {
             }
         }
         let no_camera = self.view_tab == ViewTab::Game && game_camera.is_none();
+        if self.view_tab == ViewTab::Game {
+            self.draw_gui(engine, view);
+        }
+        self.flush_sync_errors();
+        self.show_grid(engine);
 
         //while playing, the panels show and change the running game, like Unity; it's thrown
         //away on Stop
@@ -468,6 +518,9 @@ impl Editor {
             self.selected = None;
         }
 
+        if engine.had_input() {
+            self.undo_check = 4;
+        }
         self.track_undo();
         let title = format!(
             "Wrath Editor - {} - {}{}",
@@ -642,7 +695,10 @@ impl Editor {
         if self.play.is_some() {
             return;
         }
-        if m && s {
+        if m && ui.e.key_pressed(Key::COMMA) {
+            //Cmd+, (Ctrl+, elsewhere): the usual shortcut for an app's settings
+            self.settings_open = !self.settings_open;
+        } else if m && s {
             self.save(ui.e);
         } else if m && z && ui.shift() || m && y {
             self.redo();
@@ -682,7 +738,13 @@ impl Editor {
         if self.play.is_some() || self.ui.busy() || self.gizmo.is_some() || self.hierarchy_drag.is_some() {
             return;
         }
+        //scenes only change from input, so they're compared only for a few frames after some
+        if self.undo_check == 0 {
+            return;
+        }
+        self.undo_check -= 1;
         if self.scene != self.last {
+            self.dirty = true;
             self.undo.push(std::mem::replace(&mut self.last, self.scene.clone()));
             if self.undo.len() > 200 {
                 self.undo.remove(0);
@@ -695,6 +757,7 @@ impl Editor {
         if let Some(previous) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.scene, previous));
             self.last = self.scene.clone();
+            self.dirty = self.has_unsaved_changes();
         }
     }
 
@@ -702,6 +765,7 @@ impl Editor {
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.scene, next));
             self.last = self.scene.clone();
+            self.dirty = self.has_unsaved_changes();
         }
     }
 
@@ -767,6 +831,7 @@ impl Editor {
         match save_scene(&self.scene_path, &self.scene) {
             Ok(()) => {
                 self.saved = self.scene.clone();
+                self.dirty = false;
                 let name = self.relative(&self.scene_path);
                 self.flash(engine, format!("Saved {name}"));
             }
@@ -782,6 +847,7 @@ impl Editor {
                 self.scene = scene;
                 self.saved = self.scene.clone();
                 self.last = self.scene.clone();
+                self.dirty = false;
                 self.undo.clear();
                 self.redo.clear();
                 self.selected = None;
@@ -1083,10 +1149,86 @@ impl Editor {
         }
     }
 
+    /// Asks for a Roblox place file to import (the answer comes in `poll_import`).
+    pub fn choose_roblox_place(&mut self) {
+        if self.importing.is_none() {
+            self.importing = Some(crate::project::pick_roblox_place("Choose a Roblox place (.rbxl or .rbxlx) to import"));
+        }
+    }
+
+    fn poll_import(&mut self, engine: &Engine) {
+        let Some(answer) = self.importing.as_ref().and_then(|r| r.try_recv().ok()) else { return };
+        self.importing = None;
+        if let Some(place) = answer {
+            if self.import_roblox(&place) {
+                self.flash(engine, "Imported the Roblox place; see the console for what didn't come across");
+            } else {
+                self.flash(engine, "Import failed; see the console");
+            }
+        }
+    }
+
+    /// Turns a Roblox place into a new scene in the project's Roblox folder and opens it.
+    #[cfg(not(feature = "roblox-import"))]
+    pub fn import_roblox(&mut self, place: &Path) -> bool {
+        self.log(Level::Error, format!("This build of Wrath can't import Roblox places ({})", place.display()));
+        false
+    }
+
+    /// Whether the game would start in a scene nobody has worked on: it's missing, or holds
+    /// just what a new project's template put there.
+    #[cfg(feature = "roblox-import")]
+    fn start_scene_is_template(&self) -> bool {
+        let Ok(scene) = load_scene(&self.project.join(&self.settings.start_scene)) else { return true };
+        let template = match scene.settings.mode {
+            crate::scene::Mode::ThreeD => Scene::new_3d(),
+            crate::scene::Mode::TwoD => Scene::new_2d(),
+        };
+        let outline = |s: &Scene| {
+            let mut v: Vec<(String, String)> = s.entities.iter().map(|e| (e.name.clone(), format!("{:?}", e.shape))).collect();
+            v.sort();
+            v
+        };
+        outline(&scene) == outline(&template)
+    }
+
+    #[cfg(feature = "roblox-import")]
+    pub fn import_roblox(&mut self, place: &Path) -> bool {
+        let name = place.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        match crate::roblox::import(place, &self.project) {
+            Ok(imported) => {
+                self.log(Level::Info, format!("Imported {name} as {}", imported.scene));
+                for note in imported.notes {
+                    self.log(Level::Warning, note);
+                }
+                self.refresh_files();
+                if self.start_scene_is_template() {
+                    self.settings.start_scene = imported.scene.clone();
+                    self.save_settings();
+                    self.log(Level::Info, format!("{} is now the scene the exported game starts with (change it in Settings)", imported.scene));
+                }
+                if self.has_unsaved_changes() {
+                    self.log(Level::Warning, "The scene you left had unsaved changes (they're gone now; Cmd/Ctrl+Z won't bring them back)");
+                }
+                self.open_scene(self.project.join(&imported.scene));
+                true
+            }
+            Err(e) => {
+                self.log(Level::Error, format!("Couldn't import {name}: {e}"));
+                false
+            }
+        }
+    }
+
     pub fn open_file(&mut self, rel: &str) {
         let path = self.project.join(rel);
+        let lower = rel.to_lowercase();
+        if lower.ends_with(".rbxl") || lower.ends_with(".rbxlx") {
+            self.import_roblox(&path);
+            return;
+        }
         if rel.ends_with(".wscene") {
-            if self.dirty() {
+            if self.has_unsaved_changes() {
                 self.log(Level::Warning, "The scene you left had unsaved changes (they're gone now; Cmd/Ctrl+Z won't bring them back)");
             }
             self.open_scene(path);
@@ -1193,20 +1335,34 @@ impl Editor {
     }
 
     fn begin(&mut self, rust: Option<scripting::rust::RustScripts>) {
-        let world = World {
+        let mut world = World {
             scene: self.scene.clone(),
             input: Input::empty(),
             time: 0.0,
             logs: Vec::new(),
             project: self.project.clone(),
+            player: None,
+            changed: Vec::new(),
+            gui: Vec::new(),
+            camera: Default::default(),
+            gui_mouse: false,
         };
         self.gizmo = None;
         self.view_tab = ViewTab::Game;
         self.viewport_focused = true;
-        self.play = Some(Play { world, scripts: Scripts::new(rust), paused: false, step: false });
+        let character = crate::character::Character::wanted(&world.scene).then(|| crate::character::Character::spawn(&mut world.scene));
+        world.player = character.as_ref().map(|c| c.player_state());
+        self.play = Some(Play { world, scripts: Scripts::new(rust), paused: false, step: false, character });
         if !self.player {
             self.log(Level::Info, "Playing");
         }
+    }
+
+    /// The playing Roblox place's GUIs, over the game view.
+    fn draw_gui(&mut self, engine: &mut Engine, view: Rect) {
+        let Some(play) = &self.play else { return };
+        let character = play.world.player.as_ref().map(|p| p.model);
+        self.gui.draw(engine, &self.project, &play.world.scene, character, view, &play.world.gui, self.font);
     }
 
     pub fn stop_play(&mut self) {
@@ -1224,11 +1380,33 @@ impl Editor {
         if !play.paused || play.step {
             play.step = false;
             play.world.input = match input {
-                Some(view) => Input::read(engine, view.min()),
+                Some(view) => Input::read(engine, view.min(), glam::Vec2::new(view.w, view.h)),
                 None => Input::empty(),
             };
             play.world.time += dt;
+            let view = engine.view_rect().map_or(engine.window_size(), |r| glam::Vec2::new(r.w, r.h));
+            play.world.camera = crate::gui::CameraInfo::of(engine, view);
             play.scripts.update(&mut play.world, dt.min(0.1));
+            if let Some(character) = &mut play.character {
+                let mut controls = match input {
+                    Some(_) => crate::character::Controls::read(engine, character.first_person()),
+                    None => crate::character::Controls::default(),
+                };
+                if play.world.gui_mouse {
+                    controls.zoom = 0.0;
+                }
+                let changed = std::mem::take(&mut play.world.changed);
+                character.sync_colliders(&play.world.scene, &changed);
+                character.update(&mut play.world.scene, controls, dt, play.world.player.as_mut());
+            }
+        }
+        //the character's camera hides the mouse while it turns (always, in first person)
+        let turning = input.is_some()
+            && play.character.as_ref().is_some_and(|c| c.first_person() || engine.mouse_held(MouseButton::Right))
+            && !play.paused;
+        if turning != self.game_mouse_locked {
+            engine.set_mouse_locked(turning);
+            self.game_mouse_locked = turning;
         }
         let logs = std::mem::take(&mut play.world.logs);
         for l in logs {
@@ -1268,7 +1446,10 @@ impl Editor {
 
     /// Saves the scene and gathers what an export needs.
     pub fn export_job(&mut self, platform: crate::export::Platform, folder: PathBuf) -> crate::export::Job {
-        let _ = save_scene(&self.scene_path, &self.scene).map(|()| self.saved = self.scene.clone());
+        if save_scene(&self.scene_path, &self.scene).is_ok() {
+            self.saved = self.scene.clone();
+            self.dirty = false;
+        }
         //scripts from every scene, since the game can load any of them
         let scenes: Vec<Scene> = self.files_with(&["wscene"]).iter().filter_map(|f| load_scene(&self.project.join(f)).ok()).collect();
         let mut scripts: Vec<String> = scenes.iter().chain([&self.scene]).flat_map(|s| s.entities.iter()).filter_map(|e| e.script.clone()).collect();

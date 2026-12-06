@@ -7,7 +7,7 @@ use std::path::Path;
 use glam::{Mat4, Vec3};
 use wrath_game_engine as w;
 
-use crate::scene::{Entity, EntityId, LightKind, Mode, Scene, Shading, Shape};
+use crate::scene::{sun_at, Entity, EntityId, LightKind, Mode, Scene, Shading, Shape, ToneMapping};
 
 #[derive(Default)]
 pub struct Sync {
@@ -15,9 +15,13 @@ pub struct Sync {
     free: HashMap<String, Vec<w::ObjectId>>,
     lights: HashMap<EntityId, w::ObjectId>,
     free_lights: Vec<w::ObjectId>,
-    textures: HashMap<(String, bool), Option<w::TextureId>>,
+    /// Path -> the texture loaded smooth and pixel-art (looked up by &str: no string made per frame).
+    textures: HashMap<String, [Option<Option<w::TextureId>>; 2]>,
     failed_meshes: HashMap<String, ()>,
-    sky: Option<bool>,
+    /// One mesh per shape or model, shared by every object using it (so they draw together).
+    meshes: HashMap<String, w::MeshId>,
+    /// The sky last made: whether there is one, and where its sun was (rounded).
+    sky: Option<(bool, [i32; 3], Option<std::path::PathBuf>)>,
     /// Problems to show in the console (a missing texture, a broken model...).
     pub errors: Vec<String>,
 }
@@ -30,16 +34,47 @@ fn mesh_key(shape: &Shape) -> Option<String> {
     }
 }
 
+/// Whether `shape` is the mesh `mesh_key` called `key` (without making a new string every frame).
+fn same_mesh(shape: &Shape, key: &str) -> bool {
+    match shape {
+        Shape::None => false,
+        Shape::Primitive(p) => key.strip_prefix("primitive:") == Some(p.as_str()),
+        Shape::Model(path) => key.strip_prefix("model:") == Some(path.as_str()),
+    }
+}
+
 /// The direction an entity faces: its -Z axis, like cameras.
 pub fn forward(world: Mat4) -> Vec3 {
     world.transform_vector3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z)
 }
 
+/// Where the time of day puts the sun, if the scene's Lighting drives it.
+fn sun(scene: &Scene) -> Option<(Vec3, f32)> {
+    let s = &scene.settings;
+    (s.sun_from_time && s.mode == Mode::ThreeD).then(|| sun_at(s.time_of_day, s.latitude))
+}
+
+/// A sky for the sun going this way: blue by day, orange around sunrise and sunset, dark at night.
+fn sky_for(sun_direction: Vec3) -> w::Sky {
+    let day = w::Sky { sun_direction, ..Default::default() };
+    let height = -sun_direction.y;
+    let dusk = (1.0 - (height - 0.02).abs() / 0.25).clamp(0.0, 1.0);
+    let light = ((height + 0.12) / 0.3).clamp(0.0, 1.0);
+    let mix = |a: Vec3, b: Vec3, t: f32| a.lerp(b, t);
+    let night = |c: Vec3| c * 0.04 + Vec3::new(0.005, 0.008, 0.02);
+    w::Sky {
+        zenith: mix(night(day.zenith), mix(day.zenith, Vec3::new(0.25, 0.3, 0.6), dusk * 0.6), light),
+        horizon: mix(night(day.horizon), mix(day.horizon, Vec3::new(1.0, 0.5, 0.25), dusk), light),
+        ground: mix(night(day.ground), day.ground, light),
+        sun_color: if height > -0.02 { mix(day.sun_color, Vec3::new(40.0, 20.0, 8.0), dusk) } else { Vec3::ZERO },
+        ..day
+    }
+}
+
 impl Sync {
     pub fn texture(&mut self, engine: &mut w::Engine, project: &Path, path: &str, pixel_art: bool) -> Option<w::TextureId> {
-        let key = (path.to_string(), pixel_art);
-        if let Some(t) = self.textures.get(&key) {
-            return *t;
+        if let Some(Some(t)) = self.textures.get(path).map(|t| t[pixel_art as usize]) {
+            return t;
         }
         let full = project.join(path);
         let loaded = std::fs::read(&full)
@@ -52,7 +87,7 @@ impl Sync {
                 None
             }
         };
-        self.textures.insert(key, id);
+        self.textures.entry(path.to_string()).or_default()[pixel_art as usize] = Some(id);
         id
     }
 
@@ -64,17 +99,27 @@ impl Sync {
             return None;
         }
         let white = engine.white_texture();
-        let made = match shape {
-            Shape::None => return None,
-            Shape::Primitive(p) => match crate::names::primitive(p) {
-                Some(primitive) => engine.add_object(primitive, white, None),
-                None => Err(format!("Unknown shape {p:?}")),
-            },
-            Shape::Model(path) => {
-                let full = project.join(path);
-                engine.add_object(full.to_string_lossy().as_ref(), white, None)
+        let mesh = match self.meshes.get(key) {
+            Some(mesh) => Ok(*mesh),
+            None => {
+                let made = match shape {
+                    Shape::None => return None,
+                    Shape::Primitive(p) => match crate::shapes::mesh(p) {
+                        Some(mesh) => engine.add_mesh(mesh),
+                        None => Err(format!("Unknown shape {p:?}")),
+                    },
+                    Shape::Model(path) => {
+                        let full = project.join(path);
+                        engine.add_mesh(full.to_string_lossy().as_ref())
+                    }
+                };
+                if let Ok(mesh) = made {
+                    self.meshes.insert(key.to_string(), mesh);
+                }
+                made
             }
         };
+        let made = mesh.and_then(|mesh| engine.add_object(mesh, white, None));
         match made {
             Ok(id) => Some(id),
             Err(e) => {
@@ -102,11 +147,11 @@ impl Sync {
 
     /// Makes the engine show `scene`.
     pub fn apply(&mut self, engine: &mut w::Engine, project: &Path, scene: &Scene) {
-        self.apply_settings(engine, scene);
+        self.apply_settings(engine, project, scene);
 
         //let go of objects whose entity is gone or changed mesh
         let stale: Vec<EntityId> = self.objects.iter()
-            .filter(|(id, (key, _))| scene.get(**id).and_then(|e| mesh_key(&e.shape)).as_deref() != Some(key.as_str()))
+            .filter(|(id, (key, _))| !scene.get(**id).is_some_and(|e| same_mesh(&e.shape, key)))
             .map(|(id, _)| *id)
             .collect();
         for id in stale {
@@ -117,35 +162,110 @@ impl Sync {
             self.release_light(engine, id);
         }
 
-        for entity in &scene.entities {
-            let active = scene.active_in_hierarchy(entity.id);
-            let world = scene.world_matrix(entity.id);
+        //only what's drawn or lights needs its place worked out (not a place's thousands of
+        //folders, keyframes and values)
+        let resolved = scene.resolve_where(|e| e.shape != Shape::None || e.light.is_some());
+        for (i, entity) in scene.entities.iter().enumerate() {
+            let (world, active) = (resolved.world[i], resolved.active[i]);
             self.apply_mesh(engine, project, entity, world, active);
             self.apply_light(engine, entity, world, active);
         }
+        self.apply_time_of_day(engine, scene);
     }
 
-    fn apply_settings(&mut self, engine: &mut w::Engine, scene: &Scene) {
+    /// The first sun, where the time of day puts it (when the Lighting says so): warmer near the
+    /// horizon, and a dim blue moon at night.
+    fn apply_time_of_day(&mut self, engine: &mut w::Engine, scene: &Scene) {
+        let Some((direction, height)) = sun(scene) else { return };
+        let Some(entity) = scene.entities.iter().find(|e| e.light.as_ref().is_some_and(|l| l.kind == LightKind::Directional)) else { return };
+        let (Some(light), Some(&id)) = (&entity.light, self.lights.get(&entity.id)) else { return };
+        let smooth = |a: f32, b: f32, x: f32| {
+            let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        //light skimming along the ground would leave every surface flat and every shadow endless,
+        //so it always comes from at least a little above the horizon
+        let lifted = |d: Vec3| {
+            let toward = -d;
+            Vec3::new(toward.x, toward.y.max(0.2), toward.z).normalize() * -1.0
+        };
+        const DUSK: f32 = -0.1; //the sun's light lasts through twilight, until it's this far down
+        let (direction, tint) = if height > DUSK {
+            let low = (1.0 - height.max(0.0) / 0.35).clamp(0.0, 1.0);
+            (lifted(direction), Vec3::ONE.lerp(Vec3::new(1.0, 0.62, 0.35), low * low) * smooth(DUSK, 0.05, height))
+        } else {
+            //then the moon, opposite the sun
+            (lifted(-direction), Vec3::new(0.55, 0.65, 1.0) * 0.25 * smooth(DUSK, DUSK - 0.1, height))
+        };
+        let object = engine.object(id);
+        object.color = (light.color * light.intensity * tint).extend(1.0);
+        object.light_kind = w::LightKind::Directional { direction };
+    }
+
+    fn apply_settings(&mut self, engine: &mut w::Engine, project: &Path, scene: &Scene) {
         let s = &scene.settings;
+        let three_d = s.mode == Mode::ThreeD;
         engine.set_background_color(s.background.x, s.background.y, s.background.z);
         engine.ambient_color = s.ambient.extend(1.0);
-        engine.fog_color = s.background;
+        engine.fog_color = s.fog_color.unwrap_or(s.background);
         engine.fog_density = s.fog_density;
-        engine.render.hdr = s.hdr;
-        engine.render.gamma_correction = s.hdr;
-        engine.render.bloom = s.bloom;
-        engine.render.shadows = s.shadows;
-        engine.render.ssao = s.ssao && s.mode == Mode::ThreeD;
-        engine.render.tone_mapping = w::ToneMapping::Aces;
-        let sky = s.sky && s.mode == Mode::ThreeD;
-        if self.sky != Some(sky) {
-            self.sky = Some(sky);
-            if sky {
-                let sun = scene.entities.iter()
-                    .find(|e| e.light.as_ref().is_some_and(|l| l.kind == LightKind::Directional))
-                    .map(|e| forward(scene.world_matrix(e.id)));
-                let sky = w::Sky { sun_direction: sun.unwrap_or(w::Sky::default().sun_direction), ..Default::default() };
-                if let Err(e) = engine.set_environment_sky(sky) {
+        let r = &mut engine.render;
+        r.hdr = s.hdr;
+        r.gamma_correction = s.hdr;
+        r.exposure = s.exposure.max(0.0);
+        r.tone_mapping = match s.tone_mapping {
+            ToneMapping::Aces => w::ToneMapping::Aces,
+            ToneMapping::Reinhard => w::ToneMapping::Reinhard,
+            ToneMapping::Exposure => w::ToneMapping::Exposure,
+        };
+        r.environment_intensity = s.environment_intensity.max(0.0);
+        r.fog_start = s.fog_start.max(0.0);
+        r.fog_height_falloff = s.fog_height_falloff.max(0.0);
+        r.fog_sun_scatter = s.fog_sun_scatter.max(0.0);
+        r.shadows = s.shadows;
+        r.shadow_distance = s.shadow_distance.max(1.0);
+        r.shadow_softness = s.shadow_softness.max(0.0);
+        r.shadow_map_size = s.shadow_resolution.clamp(256, 8192);
+        r.shadow_cascades = s.shadow_cascades.clamp(1, 4);
+        r.bloom = s.bloom;
+        r.bloom_threshold = s.bloom_threshold.max(0.0);
+        r.bloom_strength = s.bloom_intensity.max(0.0);
+        r.bloom_blur_passes = s.bloom_size.clamp(2, 20);
+        r.ssao = s.ssao && three_d;
+        r.ssao_radius = s.ssao_radius.max(0.01);
+        r.ssao_power = s.ssao_intensity.max(0.0);
+        r.antialiasing = s.antialiasing;
+        r.contrast = s.contrast.max(0.0);
+        r.saturation = s.saturation.max(0.0);
+        r.brightness = s.brightness;
+        r.tint = s.tint;
+        r.vignette = s.vignette.clamp(0.0, 1.0);
+        r.resolution_scale = s.resolution_scale.clamp(0.25, 1.0);
+        //3D worlds can be big (Roblox maps are thousands of studs across); 2D needs no more
+        //than the engine's own range
+        let (near, far) = if three_d { (0.2, 5000.0) } else { (0.1, 1000.0) };
+        engine.camera.near = near;
+        engine.camera.far = far;
+
+        //the sky, remade when the sun moves noticeably
+        let sky = s.sky && three_d;
+        let sun_direction = sun(scene).map(|(d, _)| d).or_else(|| {
+            scene.entities.iter()
+                .find(|e| e.light.as_ref().is_some_and(|l| l.kind == LightKind::Directional))
+                .map(|e| forward(scene.world_matrix(e.id)))
+        });
+        let sun_direction = sun_direction.unwrap_or(w::Sky::default().sun_direction).normalize_or(Vec3::NEG_Y);
+        let image = s.sky_image.as_ref().filter(|_| sky).map(|p| project.join(p)).filter(|p| p.is_file());
+        let key = (sky, (sun_direction * 60.0).round().as_ivec3().to_array(), image.clone());
+        if self.sky != Some(key.clone()) {
+            self.sky = Some(key);
+            if let Some(image) = image {
+                if let Err(e) = engine.load_environment_hdr(&image.to_string_lossy()) {
+                    self.errors.push(e);
+                }
+                engine.render.skybox = true;
+            } else if sky {
+                if let Err(e) = engine.set_environment_sky(sky_for(sun_direction)) {
                     self.errors.push(e);
                 }
                 engine.render.skybox = true;
@@ -156,10 +276,13 @@ impl Sync {
     }
 
     fn apply_mesh(&mut self, engine: &mut w::Engine, project: &Path, entity: &Entity, world: Mat4, active: bool) {
-        let Some(key) = mesh_key(&entity.shape) else { return };
+        if entity.shape == Shape::None {
+            return;
+        }
         let id = match self.objects.get(&entity.id) {
             Some((_, id)) => *id,
             None => {
+                let Some(key) = mesh_key(&entity.shape) else { return };
                 let Some(id) = self.take_object(engine, project, &key, &entity.shape) else { return };
                 self.objects.insert(entity.id, (key, id));
                 id
@@ -170,7 +293,8 @@ impl Sync {
             .unwrap_or(engine.white_texture());
 
         let object = engine.object(id);
-        object.visible = active;
+        //fully see-through (alpha 0) hides it; anything between is blended
+        object.visible = active && entity.color.w > 0.0;
         object.light = false;
         let (scale, rotation, position) = world.to_scale_rotation_translation();
         object.transform.position = position;
@@ -180,11 +304,15 @@ impl Sync {
         object.texture = texture;
         object.cast_shadows = entity.cast_shadows;
         let m = &entity.material;
+        let normal_map = m.normal_map.as_deref().and_then(|path| self.texture(engine, project, path, false));
+        let object = engine.object(id);
         object.material = match m.shading {
             Shading::Lit => w::Material { shading: w::Shading::Phong, shininess: m.shininess, specular: Vec3::splat(0.4), ..Default::default() },
             Shading::Pbr => w::Material::pbr(m.metallic, m.roughness),
             Shading::Unlit => w::Material { shading: w::Shading::Unlit, ..Default::default() },
         };
+        object.material.normal_map = normal_map;
+        object.material.uv_tile = m.tile.max(0.0);
     }
 
     fn apply_light(&mut self, engine: &mut w::Engine, entity: &Entity, world: Mat4, active: bool) {

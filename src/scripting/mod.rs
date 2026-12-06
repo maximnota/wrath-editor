@@ -7,6 +7,7 @@
 //! `World::enter`, so the language runtimes don't need to own it.
 
 pub mod luau;
+pub mod rbx;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod rust;
@@ -14,7 +15,7 @@ pub mod rust;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use glam::{Vec2, Vec4};
+use glam::{Vec2, Vec3, Vec4};
 use wrath_game_engine::{Engine, Key, MouseButton};
 
 use crate::scene::{Entity, EntityId, Scene, Shape};
@@ -36,28 +37,65 @@ pub struct Input {
     held: Vec<bool>,
     pressed: Vec<bool>,
     pub mouse: Vec2,
+    /// The game view's size in pixels.
+    pub view: Vec2,
     mouse_held: [bool; 3],
     mouse_pressed: [bool; 3],
+    /// How far the mouse wheel turned this frame (up is positive).
+    pub wheel: f32,
 }
 
 impl Input {
     pub fn empty() -> Self {
-        Self { held: vec![false; 512], pressed: vec![false; 512], mouse: Vec2::ZERO, mouse_held: [false; 3], mouse_pressed: [false; 3] }
+        Self { held: vec![false; 512], pressed: vec![false; 512], mouse: Vec2::ZERO, view: Vec2::new(1280.0, 720.0), mouse_held: [false; 3], mouse_pressed: [false; 3], wheel: 0.0 }
     }
 
     /// This frame's keys and buttons; the mouse is measured from `origin` (the game view's corner).
-    pub fn read(engine: &Engine, origin: Vec2) -> Self {
+    pub fn read(engine: &Engine, origin: Vec2, view: Vec2) -> Self {
         let held = (0..512).map(|k| engine.key_held(Key(k))).collect();
         let pressed = (0..512).map(|k| engine.key_pressed(Key(k))).collect();
         let buttons = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
-        Self {
+        let mut input = Self {
             held,
             pressed,
             mouse: engine.mouse_position() - origin,
+            view,
             mouse_held: buttons.map(|b| engine.mouse_held(b)),
             mouse_pressed: buttons.map(|b| engine.mouse_pressed(b)),
-        }
+            wheel: engine.mouse_wheel().y,
+        };
+        //a click the test harness asked for: pressed for a few frames at that point, then let go
+        TEST_CLICK.with(|c| {
+            if let Some((at, frame)) = c.get() {
+                input.mouse = at;
+                input.mouse_held[0] = frame < 4;
+                input.mouse_pressed[0] = frame == 0;
+                c.set((frame < 6).then_some((at, frame + 1)));
+            }
+        });
+        TEST_WHEEL.with(|c| {
+            if let Some((at, turn)) = c.take() {
+                input.mouse = at;
+                input.wheel = turn;
+            }
+        });
+        input
     }
+}
+
+thread_local! {
+    static TEST_CLICK: Cell<Option<(Vec2, u32)>> = const { Cell::new(None) };
+    static TEST_WHEEL: Cell<Option<(Vec2, f32)>> = const { Cell::new(None) };
+}
+
+/// For the test harness: turns the mouse wheel (up is positive) with the mouse at `at`.
+pub fn test_wheel(at: Vec2, turn: f32) {
+    TEST_WHEEL.with(|c| c.set(Some((at, turn))));
+}
+
+/// For the test harness: clicks the game view at `at` (pixels from its top left).
+pub fn test_click(at: Vec2) {
+    TEST_CLICK.with(|c| c.set(Some((at, 0))));
 }
 
 /// The running game: a copy of the scene that scripts change, plus this frame's input.
@@ -67,6 +105,75 @@ pub struct World {
     pub time: f32,
     pub logs: Vec<Log>,
     pub project: PathBuf,
+    /// The player's character in an imported Roblox place: what its Humanoid says, shared by
+    /// the character controller and Roblox scripts.
+    pub player: Option<PlayerState>,
+    /// Parts that scripts moved, resized, made or destroyed this frame, so collisions can follow.
+    pub changed: Vec<EntityId>,
+    /// A Roblox place's GUIs this frame, laid out by its scripts runtime, to draw.
+    pub gui: Vec<crate::gui::Cmd>,
+    /// Where the game was last seen from (for BillboardGuis).
+    pub camera: crate::gui::CameraInfo,
+    /// The mouse is over a GUI that takes it (a button, a scrolling list): the game's camera
+    /// leaves the mouse wheel alone then.
+    pub gui_mouse: bool,
+}
+
+/// A Roblox character's state.
+#[derive(Clone, Debug)]
+pub struct PlayerState {
+    /// The character Model, its Humanoid, HumanoidRootPart and the Player object.
+    pub model: EntityId,
+    pub humanoid: EntityId,
+    pub root_part: EntityId,
+    pub player: Option<EntityId>,
+    /// The middle of the character (where the HumanoidRootPart is).
+    pub position: Vec3,
+    pub health: f32,
+    pub max_health: f32,
+    pub walk_speed: f32,
+    pub jump_power: f32,
+    /// Seconds from dying to coming back (Players.RespawnTime).
+    pub respawn_time: f32,
+    /// Counting down to respawning, while dead.
+    pub respawn_in: Option<f32>,
+    /// A script moved the character: put it here.
+    pub teleport: Option<Vec3>,
+    /// A script chose where it comes back (a SpawnLocation's top).
+    pub spawn: Option<Vec3>,
+    /// What happened this frame, for scripts: died, spawned.
+    pub events: Vec<PlayerEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerEvent {
+    Died,
+    Spawned,
+}
+
+impl PlayerState {
+    pub fn new(model: EntityId, humanoid: EntityId, root_part: EntityId, position: Vec3) -> Self {
+        Self {
+            model,
+            humanoid,
+            root_part,
+            player: None,
+            position,
+            health: 100.0,
+            max_health: 100.0,
+            walk_speed: 16.0,
+            jump_power: 50.0,
+            respawn_time: 5.0,
+            respawn_in: None,
+            teleport: None,
+            spawn: None,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn dead(&self) -> bool {
+        self.respawn_in.is_some() || self.health <= 0.0
+    }
 }
 
 thread_local! {
@@ -176,7 +283,7 @@ pub fn find(name: &str) -> Option<EntityId> {
 pub fn spawn(shape: &str) -> Result<EntityId, String> {
     let shape = if shape.is_empty() {
         Shape::None
-    } else if crate::names::primitive(shape).is_some() {
+    } else if crate::shapes::known(shape) {
         Shape::Primitive(shape.to_lowercase())
     } else {
         return Err(format!("Unknown shape {shape:?}"));
@@ -318,6 +425,9 @@ pub struct Scripts {
     #[cfg(feature = "python")]
     python: Option<python::PyScripts>,
     rust: Option<rust::RustScripts>,
+    /// Roblox's API, for the Script/LocalScript/ModuleScript objects of an imported place.
+    roblox: Option<rbx::Runtime>,
+    roblox_failed: bool,
 }
 
 impl Scripts {
@@ -329,6 +439,8 @@ impl Scripts {
             #[cfg(feature = "python")]
             python: None,
             rust,
+            roblox: None,
+            roblox_failed: false,
         }
     }
 
@@ -361,6 +473,21 @@ impl Scripts {
                 }
             }
             self.instances.retain(|i| exists(i.entity));
+
+            if self.roblox.is_none() && !self.roblox_failed
+                && with_world(|w| rbx::wanted(&w.scene)).unwrap_or(false)
+            {
+                match rbx::Runtime::new() {
+                    Ok(runtime) => self.roblox = Some(runtime),
+                    Err(e) => {
+                        log(Level::Error, format!("Roblox scripts couldn't start: {e}"));
+                        self.roblox_failed = true;
+                    }
+                }
+            }
+            if let Some(runtime) = &mut self.roblox {
+                runtime.update(dt);
+            }
         });
     }
 

@@ -5,10 +5,12 @@ edition = "2024"
 description = "A scene editor for the Wrath game engine, scripted in Python, Luau or Rust"
 
 [features]
-default = ["python"]
+default = ["python", "roblox-import"]
 #Python scripting embeds the Python found at build time (it must be installed to run the editor);
 #build with --no-default-features to leave it out
 python = ["dep:pyo3"]
+#File → Import Roblox Place; exported games leave it out
+roblox-import = ["dep:rbx_binary", "dep:rbx_xml", "dep:rbx_dom_weak", "dep:rbx_reflection", "dep:rbx_reflection_database", "dep:ureq", "dep:zune-jpeg"]
 
 [dependencies]
 wrath-game-engine = { git = "https://github.com/maximnota/wrath-game-engine" }
@@ -18,8 +20,35 @@ serde_json = "1"
 mlua = { version = "0.12", features = ["luau"] }
 libloading = "0.8"
 pyo3 = { version = "0.30", features = ["auto-initialize"], optional = true }
+rbx_binary = { version = "3", optional = true }
+rbx_xml = { version = "3", optional = true }
+rbx_dom_weak = { version = "4", optional = true }
+rbx_reflection = { version = "7", optional = true }
+rbx_reflection_database = { version = "3", optional = true }
+rapier3d = "0.36.1"
+png = "0.18"
+#downloading a Roblox place's images (decals) at import
+ureq = { version = "3", optional = true }
+zune-jpeg = { version = "0.4", optional = true }
+
+#exported games: as small and fast as it gets (slow to compile, so the editor's own builds don't use it)
+[profile.player]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
 
 [profile.release]
 lto = "thin"
 codegen-units = 4
 strip = true
+
+#`cargo run` (the dev profile) is for trying things out, but an unoptimised game engine and Luau
+#run several times slower: so the dependencies (the engine, Luau, maths, physics) are always
+#fully optimised, and the editor's own code a little, while keeping quick rebuilds and debug info
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

@@ -4,12 +4,14 @@ use glam::{Vec2, Vec3};
 use wrath_game_engine::{MouseButton, Rect};
 
 use crate::editor::{BottomTab, Editor};
-use crate::scene::{capitalise, CameraComponent, Entity, Light, LightKind, Mode, Shading, Shape};
+use std::collections::HashSet;
+
+use crate::scene::{capitalise, CameraComponent, Entity, EntityId, Light, LightKind, Mode, Shading, Shape};
 use crate::scripting::{Language, Level};
 use crate::ui::{id, theme, Ui, ROW};
 use crate::viewport::Tool;
 
-const PRIMITIVES: [&str; 8] = ["cube", "sphere", "plane", "pyramid", "quad", "circle", "triangle", "mobius"];
+const PRIMITIVES: [&str; 11] = ["cube", "sphere", "plane", "pyramid", "quad", "circle", "triangle", "mobius", "wedge", "corner wedge", "cylinder"];
 
 /// How round panel corners are.
 pub const PANEL_RADIUS: f32 = 7.0;
@@ -73,16 +75,17 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     // file menu
     let file = next(52.0);
     if ui.button(id("file"), file, "File") {
-        let items = ["New / Open Project...", "New Scene", "Save   (Cmd/Ctrl+S)", "Project Settings", "Export Game...", "Show Project Folder"];
-        ui.open_menu(id("file-menu"), file, items.map(String::from).to_vec(), 200.0);
+        let items = ["New / Open Project...", "New Scene", "Save   (Cmd/Ctrl+S)", "Import Roblox Place...", "Project Settings", "Export Game...", "Show Project Folder"];
+        ui.open_menu(id("file-menu"), file, items.map(String::from).to_vec(), 210.0);
     }
     if let Some(i) = ui.menu_result(id("file-menu")) {
         match i {
             0 => ed.close_project(),
             1 => ed.new_scene(ui.e),
             2 => ed.save(ui.e),
-            3 => ed.settings_open = true,
-            4 => ed.open_export(),
+            3 => ed.choose_roblox_place(),
+            4 => ed.settings_open = true,
+            5 => ed.open_export(),
             _ => {
                 if let Err(e) = crate::editor::open_with_system(&ed.project) {
                     ed.log(Level::Error, e);
@@ -214,6 +217,39 @@ fn make_from_menu(index: usize, mode: Mode) -> Entity {
     e
 }
 
+/// The hierarchy's rows: (entity, depth, has children), rows under a collapsed one left out.
+/// Worked out again only when the tree's shape or the folding changes, not every frame: a
+/// Roblox place has thousands of instances.
+fn hierarchy_rows(ed: &Editor) -> std::rc::Rc<Vec<(EntityId, usize, bool)>> {
+    type Rows = std::rc::Rc<Vec<(EntityId, usize, bool)>>;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(u64, Rows)>> = const { std::cell::RefCell::new(None) };
+    }
+    let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x100000001b3).rotate_left(17);
+    let mut key = ed.scene.entities.len() as u64;
+    for e in &ed.scene.entities {
+        key = mix(key, e.id.wrapping_mul(31) ^ e.parent.map_or(0, |p| p.wrapping_add(1) << 1));
+    }
+    //the folded set in any order
+    key ^= ed.collapsed.iter().fold(0u64, |acc, &c| acc.wrapping_add(mix(0x9e3779b97f4a7c15, c)));
+    if let Some(rows) = CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, rows)| rows.clone())) {
+        return rows;
+    }
+    let parents: HashSet<EntityId> = ed.scene.entities.iter().filter_map(|e| e.parent).collect();
+    let mut rows = Vec::new();
+    let mut hide_below: Option<usize> = None;
+    for (entity_id, depth) in ed.scene.tree() {
+        if hide_below.is_some_and(|d| depth > d) {
+            continue;
+        }
+        hide_below = ed.collapsed.contains(&entity_id).then_some(depth);
+        rows.push((entity_id, depth + 1, parents.contains(&entity_id)));
+    }
+    let rows = std::rc::Rc::new(rows);
+    CACHE.with(|c| *c.borrow_mut() = Some((key, rows.clone())));
+    rows
+}
+
 pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     let body = panel(ui, r, "Hierarchy");
     let add = Rect::new(r.x + r.w - 58.0, r.y + 3.0, 52.0, 20.0);
@@ -225,16 +261,7 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         ed.add_entity(e);
     }
 
-    //rows under a collapsed one are hidden
-    let mut tree = Vec::new();
-    let mut hide_below: Option<usize> = None;
-    for (entity_id, depth) in ed.scene.tree() {
-        if hide_below.is_some_and(|d| depth > d) {
-            continue;
-        }
-        hide_below = ed.collapsed.contains(&entity_id).then_some(depth);
-        tree.push((entity_id, depth + 1));
-    }
+    let tree = hierarchy_rows(ed);
     let scroll_id = id("hierarchy");
     let offset = ui.begin_scroll(scroll_id, body);
     //the scene itself, at the top like Unity
@@ -242,9 +269,17 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     let scene_name = ed.scene_path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Scene".into());
     ui.round(scene_row, theme::HEADER);
     ui.label(Rect::new(scene_row.x + 8.0, scene_row.y, scene_row.w - 16.0, ROW), theme::TEXT, &format!("{scene_name}{}", if ed.dirty() { " *" } else { "" }));
-    let mut row_y = body.y + 4.0 + ROW - offset;
+    //the scene's Lighting, always just under it (like Roblox's Lighting service)
+    let lighting_row = Rect::new(body.x + 2.0, body.y + 4.0 + ROW - offset, body.w - 4.0, ROW);
+    let lighting_selected = ed.lighting_selected && ed.selected.is_none();
+    if ui.selectable(id("lighting-row"), lighting_row, "Lighting  [sky, sun, fog, effects]", lighting_selected, 14.0) {
+        ed.selected = None;
+        ed.lighting_selected = true;
+    }
+    let mut row_y = body.y + 4.0 + ROW * 2.0 - offset;
     let mut hovered_row = None;
-    for (entity_id, depth) in &tree {
+    for &(entity_id, depth, has_children) in tree.iter() {
+        let (entity_id, depth) = (&entity_id, &depth);
         let row = Rect::new(body.x + 2.0, row_y, body.w - 4.0, ROW);
         row_y += ROW;
         if row.y + row.h < body.y || row.y > body.y + body.h {
@@ -257,7 +292,6 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         let selected = ed.selected == Some(e.id);
         let indent = *depth as f32 * 14.0;
         //the fold arrow, for rows with children
-        let has_children = ed.scene.children(Some(e.id)).next().is_some();
         let arrow = Rect::new(row.x + indent - 10.0, row.y, 16.0, ROW);
         let mut toggled = false;
         if has_children && ui.pressed(arrow) {
@@ -297,7 +331,7 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             ed.hierarchy_drag = Some((e.id, ui.mouse, false));
         }
     }
-    let content = (tree.len() + 1) as f32 * ROW + 8.0;
+    let content = (tree.len() + 2) as f32 * ROW + 8.0;
     ui.end_scroll(scroll_id, body, content);
 
     if let Some(i) = ui.menu_result(id("row-menu")) {
@@ -326,8 +360,8 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             let name = ed.scene.get(dragged).map(|e| e.name.clone()).unwrap_or_default();
             ui.label(Rect::new(ui.mouse.x + 12.0, ui.mouse.y, 200.0, 18.0), theme::YELLOW, &name);
             if let Some(target) = hovered_row.filter(|t| *t != dragged) {
-                let row = tree.iter().position(|(i, _)| *i == target).unwrap_or(0);
-                let ry = body.y + 4.0 + ROW - offset + row as f32 * ROW;
+                let row = tree.iter().position(|(i, _, _)| *i == target).unwrap_or(0);
+                let ry = body.y + 4.0 + ROW * 2.0 - offset + row as f32 * ROW;
                 ui.round_outline(Rect::new(body.x + 2.0, ry, body.w - 4.0, ROW), theme::YELLOW);
             }
         }
@@ -348,15 +382,16 @@ pub fn left(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     ed.hierarchy_hover = hovered_row;
     if let Some((_, _, true)) = &ed.browser.drag {
         if let Some(target) = hovered_row {
-            let row = tree.iter().position(|(i, _)| *i == target).unwrap_or(0);
-            let ry = body.y + 4.0 + ROW - offset + row as f32 * ROW;
+            let row = tree.iter().position(|(i, _, _)| *i == target).unwrap_or(0);
+            let ry = body.y + 4.0 + ROW * 2.0 - offset + row as f32 * ROW;
             ui.round_outline(Rect::new(body.x + 2.0, ry, body.w - 4.0, ROW), theme::YELLOW);
         }
     }
 
     // clicking empty space clears the selection
-    if ui.pressed(body) && hovered_row.is_none() {
+    if ui.pressed(body) && hovered_row.is_none() && !lighting_row.contains(ui.mouse) {
         ed.selected = None;
+        ed.lighting_selected = false;
     }
 }
 
@@ -404,7 +439,11 @@ pub fn right(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     let offset = ui.begin_scroll(scroll_id, body);
     let mut rows = Rows { x: body.x + 10.0, y: body.y + 6.0 - offset, w: body.w - 20.0 };
     match ed.selected {
-        Some(selected) => entity_inspector(ed, ui, &mut rows, selected),
+        Some(selected) => {
+            ed.lighting_selected = false;
+            entity_inspector(ed, ui, &mut rows, selected)
+        }
+        None if ed.lighting_selected => lighting_inspector(ed, ui, &mut rows),
         None => {
             let r = rows.full(ROW);
             ui.label(r, theme::TEXT_DIM, "Select an object to see its properties.");
@@ -412,6 +451,55 @@ pub fn right(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     }
     let content = rows.y + offset - body.y + 10.0;
     ui.end_scroll(scroll_id, body, content);
+}
+
+/// The Roblox API key that imports use to download a place's images. It's the user's, so it's
+/// kept in their home folder rather than in the project.
+#[cfg(feature = "roblox-import")]
+fn roblox_settings(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
+    use crate::roblox_assets as assets;
+    rows.section(ui, "Roblox");
+    let (l, f) = rows.row();
+    row_label(ui, l, "API key");
+    ui.tooltip(l, "A Roblox Open Cloud API key, for downloading a place's decals and textures when you import it");
+    let field_id = id("roblox-api-key");
+    //the saved key never shows in full: just its last few letters
+    let hidden = ed.roblox_key.as_ref().map(|k| {
+        let end: String = k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("**** {end}")
+    });
+    let has_key = hidden.is_some();
+    let field = if has_key { Rect::new(f.x, f.y, f.w - 74.0, f.h) } else { f };
+    if !ui.is_editing(field_id) {
+        ed.roblox_key_field = hidden.clone().unwrap_or_default();
+    }
+    if ui.text_field(field_id, field, &mut ed.roblox_key_field) && Some(&ed.roblox_key_field) != hidden.as_ref() {
+        let key = ed.roblox_key_field.trim().to_string();
+        match assets::save_api_key(&key) {
+            Ok(()) => ed.roblox_key = assets::api_key(),
+            Err(e) => ed.log(crate::scripting::Level::Error, format!("Couldn't save the Roblox API key: {e}")),
+        }
+    }
+    if !has_key && !ui.is_editing(field_id) {
+        ui.label(Rect::new(field.x + 6.0, field.y, field.w - 8.0, field.h), theme::TEXT_DIM, "Paste a key here");
+    }
+    if has_key && ui.button(id("roblox-api-key-remove"), Rect::new(f.x + f.w - 70.0, f.y, 70.0, f.h), "Remove") {
+        match assets::save_api_key("") {
+            Ok(()) => ed.roblox_key = assets::api_key(),
+            Err(e) => ed.log(crate::scripting::Level::Error, format!("Couldn't remove the Roblox API key: {e}")),
+        }
+    }
+    let lines: &[&str] = if assets::key_from_environment() {
+        &["Using the key in the ROBLOX_API_KEY", "environment variable."]
+    } else if has_key {
+        &["Imports download the place's decals and", "textures with it; it needs the legacy-asset", "API system's \"manage\" operation. It's kept", "on this computer, not in the project."]
+    } else {
+        &["Imports need one to download decals and", "textures uploaded to Roblox. Make one on the", "Creator Dashboard (Open Cloud API keys) with", "the legacy-asset API system, operation", "\"manage\" (legacy-asset:manage)."]
+    };
+    for line in lines {
+        let r = rows.full(16.0);
+        ui.label(r, theme::TEXT_DIM, line);
+    }
 }
 
 fn scene_settings(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
@@ -445,30 +533,14 @@ fn scene_settings(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
     }
     ui.tooltip(l, "The scene a built game starts with");
 
-    let s = &mut ed.scene.settings;
-    rows.section(ui, "Scene");
-    let (l, f) = rows.row();
-    row_label(ui, l, "Background");
-    let mut bg = s.background.extend(1.0);
-    if ui.color(id("bg"), f, &mut bg, false) {
-        s.background = bg.truncate();
-    }
-    let (l, f) = rows.row();
-    row_label(ui, l, "Ambient");
-    let mut ambient = s.ambient.extend(1.0);
-    if ui.color(id("ambient"), f, &mut ambient, false) {
-        s.ambient = ambient.truncate();
-    }
-    let (l, f) = rows.row();
-    row_label(ui, l, "Fog");
-    ui.slider(id("fog"), f, &mut s.fog_density, 0.0, 0.2);
+    rows.section(ui, "Lighting");
+    let r = rows.full(16.0);
+    ui.label(r, theme::TEXT_DIM, "Sky, sun, shadows, fog and effects: select");
+    let r = rows.full(16.0);
+    ui.label(r, theme::TEXT_DIM, "Lighting at the top of the Hierarchy.");
 
-    rows.section(ui, "Rendering");
-    for (label, value) in [("Sky", &mut s.sky), ("HDR", &mut s.hdr), ("Bloom", &mut s.bloom), ("Shadows", &mut s.shadows), ("SSAO", &mut s.ssao)] {
-        let (l, f) = rows.row();
-        row_label(ui, l, label);
-        ui.checkbox(id(("render", label)), f, value);
-    }
+    #[cfg(feature = "roblox-import")]
+    roblox_settings(ed, ui, rows);
 
     rows.section(ui, "Help");
     let lines = [
@@ -485,6 +557,131 @@ fn scene_settings(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
     for line in lines {
         let r = rows.full(16.0);
         ui.label(r, theme::TEXT_DIM, line);
+    }
+}
+
+/// The scene's Lighting: everything about how the world looks that isn't one object.
+fn lighting_inspector(ed: &mut Editor, ui: &mut Ui, rows: &mut Rows) {
+    use crate::scene::ToneMapping;
+    let three_d = ed.mode() == Mode::ThreeD;
+    let s = &mut ed.scene.settings;
+    let r = rows.full(ROW);
+    ui.label(r, theme::TEXT, "Lighting");
+
+    fn slider(ui: &mut Ui, rows: &mut Rows, label: &str, tip: &str, value: &mut f32, min: f32, max: f32) {
+        let (l, f) = rows.row();
+        row_label(ui, l, label);
+        ui.slider(id(("lighting", label)), f, value, min, max);
+        ui.tooltip(l, tip);
+    }
+    fn check(ui: &mut Ui, rows: &mut Rows, label: &str, tip: &str, value: &mut bool) {
+        let (l, f) = rows.row();
+        row_label(ui, l, label);
+        ui.checkbox(id(("lighting", label)), f, value);
+        ui.tooltip(l, tip);
+    }
+    fn colour(ui: &mut Ui, rows: &mut Rows, label: &str, tip: &str, value: &mut Vec3) -> bool {
+        let (l, f) = rows.row();
+        row_label(ui, l, label);
+        let mut c = value.extend(1.0);
+        let changed = ui.color(id(("lighting", label)), f, &mut c, false);
+        if changed {
+            *value = c.truncate();
+        }
+        ui.tooltip(l, tip);
+        changed
+    }
+    fn choose(ui: &mut Ui, rows: &mut Rows, label: &str, tip: &str, current: &str, options: &[String]) -> Option<usize> {
+        let (l, f) = rows.row();
+        row_label(ui, l, label);
+        ui.tooltip(l, tip);
+        ui.dropdown(id(("lighting", label)), f, current, options)
+    }
+
+    rows.section(ui, "Sky and sun");
+    colour(ui, rows, "Background", "Behind everything when there's no sky (and the fog's colour unless it has its own)", &mut s.background);
+    colour(ui, rows, "Ambient", "Light that reaches everywhere, even in shadow", &mut s.ambient);
+    if three_d {
+        check(ui, rows, "Sky", "A sky that also lights shiny and metal (PBR) materials", &mut s.sky);
+        slider(ui, rows, "Sky light", "How strongly the sky lights PBR materials", &mut s.environment_intensity, 0.0, 3.0);
+        check(ui, rows, "Time of day", "The sun follows the clock below instead of the sun light's rotation, like Roblox's ClockTime", &mut s.sun_from_time);
+        if s.sun_from_time {
+            slider(ui, rows, "Clock", "Hours: 6 sunrise, 12 noon, 18 sunset", &mut s.time_of_day, 0.0, 24.0);
+            slider(ui, rows, "Latitude", "Degrees north: how high the sun gets at noon", &mut s.latitude, -90.0, 90.0);
+        }
+    }
+
+    rows.section(ui, "Camera");
+    check(ui, rows, "HDR", "Light can be brighter than white, then is toned down like a camera (needed for bloom and nice sunsets)", &mut s.hdr);
+    slider(ui, rows, "Exposure", "Overall brightness", &mut s.exposure, 0.0, 4.0);
+    let names: Vec<String> = ToneMapping::ALL.iter().map(|t| t.name().to_string()).collect();
+    if let Some(i) = choose(ui, rows, "Tone mapping", "How bright light is squeezed into the screen's range", s.tone_mapping.name(), &names) {
+        s.tone_mapping = ToneMapping::ALL[i];
+    }
+    check(ui, rows, "Antialiasing", "Smooths jagged edges (FXAA)", &mut s.antialiasing);
+
+    if three_d {
+        rows.section(ui, "Shadows");
+        check(ui, rows, "Shadows", "Lights with Shadows on cast them", &mut s.shadows);
+        slider(ui, rows, "Distance", "How far from the camera the sun's shadows reach", &mut s.shadow_distance, 10.0, 2000.0);
+        slider(ui, rows, "Softness", "Blur of shadow edges, 0 = hard", &mut s.shadow_softness, 0.0, 4.0);
+        let sizes = [1024u32, 2048, 4096];
+        let names: Vec<String> = ["Low (1024)", "Medium (2048)", "High (4096)"].map(String::from).to_vec();
+        let current = sizes.iter().position(|&x| x == s.shadow_resolution).map(|i| names[i].clone()).unwrap_or_else(|| s.shadow_resolution.to_string());
+        if let Some(i) = choose(ui, rows, "Quality", "Shadow map size: higher is sharper but slower", &current, &names) {
+            s.shadow_resolution = sizes[i];
+        }
+        let mut cascades = s.shadow_cascades as f32;
+        slider(ui, rows, "Cascades", "The sun's shadow is split into this many maps; more keeps nearby shadows sharp over long distances", &mut cascades, 1.0, 4.0);
+        s.shadow_cascades = cascades.round().clamp(1.0, 4.0) as u32;
+    }
+
+    rows.section(ui, "Fog and atmosphere");
+    slider(ui, rows, "Density", "0 = no fog", &mut s.fog_density, 0.0, 0.05);
+    let mut fog = s.fog_color.unwrap_or(s.background);
+    if colour(ui, rows, "Colour", "The fog's colour (the background's until you change it)", &mut fog) {
+        s.fog_color = Some(fog);
+    }
+    slider(ui, rows, "Start", "No fog closer than this", &mut s.fog_start, 0.0, 500.0);
+    if three_d {
+        slider(ui, rows, "Height falloff", "0: fog is the same everywhere. More: it thins out going up and pools low down", &mut s.fog_height_falloff, 0.0, 0.5);
+        slider(ui, rows, "Sun glow", "How much the sun lights up the fog looking towards it", &mut s.fog_sun_scatter, 0.0, 2.0);
+    }
+
+    rows.section(ui, "Bloom");
+    check(ui, rows, "Bloom", "Glow around bright things (works best with HDR)", &mut s.bloom);
+    if s.bloom {
+        slider(ui, rows, "Intensity", "How strong the glow is", &mut s.bloom_intensity, 0.0, 2.0);
+        slider(ui, rows, "Threshold", "Only things brighter than this glow", &mut s.bloom_threshold, 0.0, 4.0);
+        let mut size = s.bloom_size as f32;
+        slider(ui, rows, "Size", "How far the glow spreads", &mut size, 2.0, 16.0);
+        s.bloom_size = (size.round() as u32 / 2 * 2).max(2);
+    }
+
+    if three_d {
+        rows.section(ui, "Ambient occlusion");
+        check(ui, rows, "SSAO", "Darkens creases and corners where ambient light can't reach", &mut s.ssao);
+        if s.ssao {
+            slider(ui, rows, "Radius", "How far around a point to look for things blocking light", &mut s.ssao_radius, 0.05, 3.0);
+            slider(ui, rows, "Intensity", "How dark the corners get", &mut s.ssao_intensity, 0.0, 4.0);
+        }
+    }
+
+    rows.section(ui, "Performance");
+    slider(ui, rows, "Resolution", "How many of the screen's pixels the 3D view is drawn with (1 = all). Lower is faster but softer; on a Retina screen 0.75 looks nearly the same", &mut s.resolution_scale, 0.25, 1.0);
+
+    rows.section(ui, "Colour grading");
+    slider(ui, rows, "Contrast", "1 = unchanged", &mut s.contrast, 0.0, 2.0);
+    slider(ui, rows, "Saturation", "0 = black and white, 1 = unchanged", &mut s.saturation, 0.0, 2.0);
+    slider(ui, rows, "Brightness", "Added to every colour, 0 = unchanged", &mut s.brightness, -0.5, 0.5);
+    colour(ui, rows, "Tint", "Multiplies every colour, white = unchanged", &mut s.tint);
+    slider(ui, rows, "Vignette", "Darkens the corners of the screen", &mut s.vignette, 0.0, 1.0);
+
+    let r = rows.full(ROW);
+    if ui.button(id("lighting-reset"), r, "Reset effects to defaults") {
+        let d = crate::scene::Settings::default();
+        (s.contrast, s.saturation, s.brightness, s.tint, s.vignette) = (d.contrast, d.saturation, d.brightness, d.tint, d.vignette);
+        (s.exposure, s.tone_mapping) = (d.exposure, d.tone_mapping);
     }
 }
 

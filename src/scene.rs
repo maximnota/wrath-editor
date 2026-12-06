@@ -83,11 +83,16 @@ pub struct Material {
     pub shininess: f32,
     /// Keeps the texture blocky (for pixel art) instead of smoothing it.
     pub pixel_art: bool,
+    /// A normal map (project-relative path) for bumps.
+    pub normal_map: Option<String>,
+    /// Studs per repeat of the texture, laid onto each face so it tiles instead of stretching
+    /// (Roblox's materials); 0 stretches it over each face.
+    pub tile: f32,
 }
 
 impl Default for Material {
     fn default() -> Self {
-        Self { shading: Shading::Lit, metallic: 0.0, roughness: 0.5, shininess: 32.0, pixel_art: false }
+        Self { shading: Shading::Lit, metallic: 0.0, roughness: 0.5, shininess: 32.0, pixel_art: false, normal_map: None, tile: 0.0 }
     }
 }
 
@@ -151,6 +156,58 @@ pub struct Entity {
     pub camera: Option<CameraComponent>,
     /// A .py, .luau or .rs file in the project.
     pub script: Option<String>,
+    /// What this was in an imported Roblox place, kept for running its scripts later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roblox: Option<RobloxData>,
+}
+
+/// The Roblox side of an imported instance: the things a Wrath entity has no field for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RobloxData {
+    /// "Part", "Model", "Script", "SpawnLocation"...
+    pub class: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub anchored: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub can_collide: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub can_touch: bool,
+    /// 0 (solid) to 1 (invisible).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub transparency: f32,
+    /// "Plastic", "Wood", "Neon"...
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub material: String,
+    /// The part's real size in studs (a ball or cylinder's scale can differ from it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<Vec3>,
+    /// MeshPart, SpecialMesh and Decal asset ids ("rbxassetid://...").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    /// Scripts: their source, written out as a .luau file in the project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    /// CollectionService tags.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Properties scripts can read that Wrath has no field for (a StringValue's Value, an
+    /// Animation's AnimationId...). Plain values as they are; others as {"t": type, "v": ...}.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub props: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Instance attributes (GetAttribute), stored the same way.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attributes: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(f: &f32) -> bool {
+    *f == 0.0
 }
 
 impl Default for Entity {
@@ -169,6 +226,7 @@ impl Default for Entity {
             light: None,
             camera: None,
             script: None,
+            roblox: None,
         }
     }
 }
@@ -194,6 +252,76 @@ pub struct Settings {
     pub bloom: bool,
     pub shadows: bool,
     pub ssao: bool,
+
+    // ---- the rest of the Lighting object ----
+    /// The sun follows `time_of_day` (hours, 0-24) instead of the sun light's own rotation, like
+    /// Roblox's ClockTime. At night it becomes a dim moon.
+    pub sun_from_time: bool,
+    pub time_of_day: f32,
+    /// Degrees north: how high the sun gets at noon.
+    pub latitude: f32,
+    /// Brightness before tone mapping, as a factor (Roblox's ExposureCompensation n is 2^n).
+    pub exposure: f32,
+    pub tone_mapping: ToneMapping,
+    /// How much the sky lights PBR materials (Roblox's EnvironmentDiffuse/SpecularScale).
+    pub environment_intensity: f32,
+    /// A picture of the sky all round (an equirectangular .hdr in the project), shown instead
+    /// of the made-up sky and lighting the scene: an imported Roblox Sky's skybox.
+    pub sky_image: Option<String>,
+
+    /// None: the fog is the background colour.
+    pub fog_color: Option<Vec3>,
+    pub fog_start: f32,
+    pub fog_height_falloff: f32,
+    pub fog_sun_scatter: f32,
+
+    /// How far from the camera the sun's shadows reach.
+    pub shadow_distance: f32,
+    /// Edge blur, 0 = hard.
+    pub shadow_softness: f32,
+    /// Shadow map size in pixels (1024, 2048, 4096): bigger is sharper.
+    pub shadow_resolution: u32,
+    /// 1-4: more cascades keep near shadows sharp over a long distance.
+    pub shadow_cascades: u32,
+
+    pub bloom_threshold: f32,
+    pub bloom_intensity: f32,
+    /// Blur passes: bigger glow.
+    pub bloom_size: u32,
+    pub ssao_radius: f32,
+    pub ssao_intensity: f32,
+
+    pub antialiasing: bool,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub brightness: f32,
+    pub tint: Vec3,
+    pub vignette: f32,
+
+    /// The 3D view's resolution as a fraction of the screen's pixels (0.25-1): lower is faster
+    /// but blurrier. High-DPI (Retina) screens have pixels to spare, so 0.75 there looks nearly the same.
+    pub resolution_scale: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToneMapping {
+    /// Filmic, with contrast.
+    #[default]
+    Aces,
+    /// Soft and flat.
+    Reinhard,
+    Exposure,
+}
+
+impl ToneMapping {
+    pub const ALL: [ToneMapping; 3] = [ToneMapping::Aces, ToneMapping::Reinhard, ToneMapping::Exposure];
+    pub fn name(self) -> &'static str {
+        match self {
+            ToneMapping::Aces => "Filmic (ACES)",
+            ToneMapping::Reinhard => "Reinhard",
+            ToneMapping::Exposure => "Exposure",
+        }
+    }
 }
 
 impl Default for Settings {
@@ -208,8 +336,51 @@ impl Default for Settings {
             bloom: false,
             shadows: true,
             ssao: false,
+            sun_from_time: false,
+            time_of_day: 14.0,
+            latitude: 41.7,
+            exposure: 1.0,
+            tone_mapping: ToneMapping::Aces,
+            environment_intensity: 1.0,
+            sky_image: None,
+            fog_color: None,
+            fog_start: 0.0,
+            fog_height_falloff: 0.0,
+            fog_sun_scatter: 0.0,
+            shadow_distance: 250.0,
+            shadow_softness: 1.0,
+            shadow_resolution: 2048,
+            shadow_cascades: 4,
+            bloom_threshold: 1.0,
+            bloom_intensity: 0.5,
+            bloom_size: 6,
+            ssao_radius: 0.5,
+            ssao_intensity: 1.5,
+            antialiasing: true,
+            contrast: 1.0,
+            saturation: 1.0,
+            brightness: 0.0,
+            tint: Vec3::ONE,
+            vignette: 0.0,
+            resolution_scale: 1.0,
         }
     }
+}
+
+/// Where the sun is at `hours` (0-24) at `latitude` degrees: the way its light travels, and
+/// how high it is (1 straight up, below 0 under the horizon).
+pub fn sun_at(hours: f32, latitude: f32) -> (Vec3, f32) {
+    let hour = (hours - 12.0) / 24.0 * std::f32::consts::TAU;
+    let latitude = latitude.to_radians();
+    //it rises in the east (+X), passes south (-Z... well, tilted by latitude) and sets in the west
+    let toward_sun = Vec3::new(-hour.sin(), hour.cos() * latitude.cos(), hour.cos() * latitude.sin()).normalize_or(Vec3::Y);
+    (-toward_sun, toward_sun.y)
+}
+
+/// `Scene::resolve`'s answer: by position in `entities`.
+pub struct Resolved {
+    pub world: Vec<Mat4>,
+    pub active: Vec<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -272,16 +443,58 @@ impl Scene {
         self.next_id
     }
 
+    /// Where an entity is in `entities`. Ids are handed out in order, so they're normally sorted
+    /// and a binary search finds them; a file edited by hand might not be, so fall back to looking.
+    pub fn position(&self, id: EntityId) -> Option<usize> {
+        match self.entities.binary_search_by_key(&id, |e| e.id) {
+            Ok(i) => Some(i),
+            Err(_) => self.entities.iter().position(|e| e.id == id),
+        }
+    }
+
     pub fn get(&self, id: EntityId) -> Option<&Entity> {
-        self.entities.iter().find(|e| e.id == id)
+        self.position(id).map(|i| &self.entities[i])
     }
 
     pub fn get_mut(&mut self, id: EntityId) -> Option<&mut Entity> {
-        self.entities.iter_mut().find(|e| e.id == id)
+        self.position(id).map(|i| &mut self.entities[i])
     }
 
     pub fn children(&self, id: Option<EntityId>) -> impl Iterator<Item = &Entity> {
         self.entities.iter().filter(move |e| e.parent == id)
+    }
+
+    /// Every entity's world matrix and whether it's active, worked out in one go (each parent
+    /// once) rather than walking up the hierarchy for every entity. Same order as `entities`.
+    pub fn resolve(&self) -> Resolved {
+        self.resolve_where(|_| true)
+    }
+
+    /// `resolve`, but only for the entities `wanted` picks (and their parents): the others are
+    /// left at the identity and inactive.
+    pub fn resolve_where(&self, wanted: impl Fn(&Entity) -> bool) -> Resolved {
+        let n = self.entities.len();
+        let mut world: Vec<Option<(Mat4, bool)>> = vec![None; n];
+        let mut chain = Vec::new();
+        for start in (0..n).filter(|&i| wanted(&self.entities[i])) {
+            //walk up to the first entity that's already worked out (or the top), then back down
+            let mut at = Some(start);
+            while let Some(i) = at {
+                if world[i].is_some() || chain.len() > n {
+                    break;
+                }
+                chain.push(i);
+                at = self.entities[i].parent.and_then(|p| self.position(p));
+            }
+            let mut above = at.and_then(|i| world[i]).unwrap_or((Mat4::IDENTITY, true));
+            while let Some(i) = chain.pop() {
+                let e = &self.entities[i];
+                above = (above.0 * e.transform.matrix(), above.1 && e.active);
+                world[i] = Some(above);
+            }
+        }
+        let (world, active) = world.into_iter().map(|w| w.unwrap_or((Mat4::IDENTITY, false))).unzip();
+        Resolved { world, active }
     }
 
     /// True if `id` is `ancestor` or sits somewhere under it.
@@ -338,7 +551,7 @@ impl Scene {
 
     /// Removes an entity and everything under it.
     pub fn remove(&mut self, id: EntityId) {
-        let doomed: Vec<EntityId> = self.entities.iter().filter(|e| self.is_descendant(e.id, id)).map(|e| e.id).collect();
+        let doomed: std::collections::HashSet<EntityId> = self.entities.iter().filter(|e| self.is_descendant(e.id, id)).map(|e| e.id).collect();
         self.entities.retain(|e| !doomed.contains(&e.id));
     }
 
@@ -377,16 +590,21 @@ impl Scene {
 
     /// Entities in hierarchy order (parents before children), with their depth.
     pub fn tree(&self) -> Vec<(EntityId, usize)> {
-        fn walk(scene: &Scene, parent: Option<EntityId>, depth: usize, out: &mut Vec<(EntityId, usize)>) {
-            for e in scene.children(parent) {
-                out.push((e.id, depth));
-                if depth < 64 {
-                    walk(scene, Some(e.id), depth + 1, out);
+        //each entity's children, in scene order, found in one pass
+        let mut children: std::collections::HashMap<Option<EntityId>, Vec<EntityId>> = std::collections::HashMap::new();
+        for e in &self.entities {
+            children.entry(e.parent).or_default().push(e.id);
+        }
+        let mut out = Vec::with_capacity(self.entities.len());
+        let mut stack: Vec<(EntityId, usize)> = children.get(&None).map(|c| c.iter().rev().map(|&id| (id, 0)).collect()).unwrap_or_default();
+        while let Some((id, depth)) = stack.pop() {
+            out.push((id, depth));
+            if depth < 64 {
+                if let Some(c) = children.get(&Some(id)) {
+                    stack.extend(c.iter().rev().map(|&child| (child, depth + 1)));
                 }
             }
         }
-        let mut out = Vec::new();
-        walk(self, None, 0, &mut out);
         out
     }
 

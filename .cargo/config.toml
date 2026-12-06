@@ -23,4 +23,9 @@ rustflags = [
     "-C", "link-arg=-sSTACK_SIZE=8MB",
     "-C", "link-arg=-sFORCE_FILESYSTEM=1",
     "-C", "link-arg=-sEXIT_RUNTIME=0",
+    # Luau is C++ and (since Emscripten 7) built with WebAssembly exceptions: link the C++
+    # runtime and the same exception model
+    "-C", "link-arg=-fwasm-exceptions",
+    "-C", "link-arg=-lc++",
+    "-C", "link-arg=-lc++abi",
 ]

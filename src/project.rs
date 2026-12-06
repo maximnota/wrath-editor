@@ -163,21 +163,52 @@ pub fn forget(project: &Path) {
 /// Shows the system's "choose a folder" window without stopping the editor; the answer comes
 /// back later (None if it was cancelled or there's no such window on this system).
 pub fn pick_folder(prompt: &str) -> Receiver<Option<PathBuf>> {
+    pick(prompt, None)
+}
+
+/// Like `pick_folder`, for a Roblox place file (.rbxl or .rbxlx).
+pub fn pick_roblox_place(prompt: &str) -> Receiver<Option<PathBuf>> {
+    pick(prompt, Some(&["rbxl", "rbxlx"]))
+}
+
+/// The system's "choose a folder" window, or "choose a file" with these extensions.
+fn pick(prompt: &str, extensions: Option<&'static [&'static str]>) -> Receiver<Option<PathBuf>> {
     let (send, receive) = mpsc::channel();
     let prompt = prompt.replace('"', "'");
     std::thread::spawn(move || {
         let output = if cfg!(target_os = "macos") {
-            std::process::Command::new("osascript")
-                .args(["-e", &format!("POSIX path of (choose folder with prompt \"{prompt}\")")])
-                .output()
+            let choose = match extensions {
+                Some(ext) => {
+                    let types: Vec<String> = ext.iter().map(|e| format!("\"{e}\"")).collect();
+                    format!("choose file with prompt \"{prompt}\" of type {{{}}}", types.join(", "))
+                }
+                None => format!("choose folder with prompt \"{prompt}\""),
+            };
+            std::process::Command::new("osascript").args(["-e", &format!("POSIX path of ({choose})")]).output()
         } else if cfg!(target_os = "windows") {
+            let dialog = match extensions {
+                Some(ext) => {
+                    let filter: Vec<String> = ext.iter().map(|e| format!("*.{e}")).collect();
+                    format!(
+                        "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = \"{prompt}\"; $d.Filter = 'Roblox places|{}'; if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}",
+                        filter.join(";")
+                    )
+                }
+                None => format!("$d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = \"{prompt}\"; if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"),
+            };
             std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", &format!(
-                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = \"{prompt}\"; if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"
-                )])
+                .args(["-NoProfile", "-Command", &format!("Add-Type -AssemblyName System.Windows.Forms; {dialog}")])
                 .output()
         } else {
-            std::process::Command::new("zenity").args(["--file-selection", "--directory", "--title", &prompt]).output()
+            let mut args = vec!["--file-selection".to_string(), "--title".into(), prompt.clone()];
+            match extensions {
+                Some(ext) => {
+                    let filter: Vec<String> = ext.iter().map(|e| format!("*.{e}")).collect();
+                    args.push(format!("--file-filter=Roblox places | {}", filter.join(" ")));
+                }
+                None => args.push("--directory".into()),
+            }
+            std::process::Command::new("zenity").args(&args).output()
         };
         let path = output
             .ok()

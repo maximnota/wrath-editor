@@ -11,14 +11,25 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod browser;
+mod character;
 mod editor;
 mod export;
+mod gui;
 mod hub;
 mod names;
 mod panels;
 mod project;
+#[cfg(feature = "roblox-import")]
+mod roblox;
+mod roblox_fonts;
+mod roblox_materials;
+#[cfg(feature = "roblox-import")]
+mod roblox_sky;
+#[cfg(feature = "roblox-import")]
+mod roblox_assets;
 mod scene;
 mod scripting;
+mod shapes;
 mod sync;
 mod ui;
 mod viewport;
@@ -90,6 +101,7 @@ fn main() -> Result<(), String> {
     let mut wait = 0u32;
     let mut frame = 0;
     engine.run(move |engine, dt| {
+        FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         editor.frame(engine, dt);
         if wait > 0 {
             wait -= 1;
@@ -112,6 +124,13 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
+/// Frames drawn so far, for the `mark` test command.
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static MARK: std::cell::Cell<Option<(std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 /// One line of a WRATH_TEST script; gives back how many frames to wait after it.
 fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u32 {
     let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -128,6 +147,78 @@ fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u3
             }
         }
         "play" => editor.start_play(),
+        "mark" => {
+            //mark [label]: the average frame time since the last mark
+            let frames = FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            let now = std::time::Instant::now();
+            if let Some((then, before)) = MARK.with(|m| m.replace(Some((now, frames)))) {
+                let n = (frames - before).max(1);
+                let ms = (now - then).as_secs_f64() * 1000.0 / n as f64;
+                println!("[test] {rest}: {ms:.2} ms a frame over {n} frames");
+            }
+        }
+        "drive" => {
+            //drive <right> <forward> <jump 0/1> <turn x> <zoom steps>, or "drive" alone to let go
+            let n: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            let at = |i: usize| n.get(i).copied().unwrap_or(0.0);
+            if let Some(c) = editor.play.as_mut().and_then(|p| p.character.as_mut()) {
+                c.forced = (!n.is_empty()).then(|| character::Controls {
+                    walk: glam::Vec2::new(at(0), at(1)),
+                    jump: at(2) > 0.0,
+                    look: glam::Vec2::new(at(3), 0.0),
+                    zoom: at(4),
+                });
+                println!("[test] character at {}", c.position);
+            }
+        }
+        "tp" => {
+            //tp x y z: put the play character there
+            let n: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            if let (Some(p), [x, y, z]) = (editor.play.as_mut().and_then(|p| p.world.player.as_mut()), n.as_slice()) {
+                p.teleport = Some(glam::Vec3::new(*x, *y, *z));
+            }
+        }
+        "click" => {
+            //click x y: the left mouse button at that point of the game view
+            let n: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            if let [x, y] = n.as_slice() {
+                crate::scripting::test_click(glam::Vec2::new(*x, *y));
+            }
+        }
+        "wheel" => {
+            //wheel x y turn: the mouse wheel, with the mouse at that point of the game view
+            let n: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            if let [x, y, turn] = n.as_slice() {
+                crate::scripting::test_wheel(glam::Vec2::new(*x, *y), *turn);
+            }
+        }
+        "player" => {
+            if let Some(p) = editor.play.as_ref().and_then(|p| p.world.player.as_ref()) {
+                println!("[test] player at {} health {} walk {} respawn_in {:?} spawn {:?} time {}", p.position, p.health, p.walk_speed, p.respawn_in, p.spawn, editor.play.as_ref().unwrap().world.time);
+            }
+        }
+        "import" => {
+            editor.import_roblox(std::path::Path::new(rest));
+        }
+        "light" => {
+            //light <setting> <json value>: changes one of the scene's Lighting settings
+            let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
+            let mut settings = serde_json::to_value(&editor.scene.settings).unwrap_or_default();
+            match serde_json::from_str::<serde_json::Value>(value) {
+                Ok(v) if settings.get(key).is_some() => {
+                    settings[key] = v;
+                    match serde_json::from_value(settings) {
+                        Ok(s) => editor.scene.settings = s,
+                        Err(e) => println!("[test] {e}"),
+                    }
+                }
+                _ => println!("[test] no setting {key} or bad value"),
+            }
+        }
+        "lighting" => {
+            editor.selected = None;
+            editor.lighting_selected = true;
+        }
         "stop" => editor.stop_play(),
         "wait" => return rest.parse().unwrap_or(1),
         "wait_play" => return if editor.play.is_none() && editor.compiling.is_some() { u32::MAX } else { 0 },
@@ -157,9 +248,27 @@ fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u3
                 Err(e) => println!("[test] {e}"),
             }
         }
+        "open_project" => {
+            if let Err(e) = editor.open_project(std::path::PathBuf::from(rest)) {
+                println!("[test] {e}");
+            }
+        }
         "move" => {
             if let Some(e) = editor.selected.and_then(|id| editor.scene.get_mut(id)) {
                 e.transform.position.x += rest.parse::<f32>().unwrap_or(1.0);
+            }
+        }
+        "camera" => {
+            //camera <eye x y z> <target x y z>: the editor's view, looking from eye at target
+            let n: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            if n.len() == 6 {
+                let (eye, target) = (glam::Vec3::new(n[0], n[1], n[2]), glam::Vec3::new(n[3], n[4], n[5]));
+                let d = target - eye;
+                let c = &mut editor.camera;
+                c.pivot = target;
+                c.distance = d.length();
+                c.yaw = d.z.atan2(d.x).to_degrees();
+                c.pitch = (d.y / d.length().max(1e-3)).asin().to_degrees();
             }
         }
         "save" => editor.save(engine),
