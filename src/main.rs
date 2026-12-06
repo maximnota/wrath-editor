@@ -7,8 +7,12 @@
 //! A game made with Build is this same program next to a copy of the project; it notices the
 //! project and plays it.
 
+//on Windows, open as a window program, not a console one (the editor has its own console)
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod browser;
 mod editor;
+mod export;
 mod hub;
 mod names;
 mod panels;
@@ -126,8 +130,20 @@ fn test_step(editor: &mut editor::Editor, engine: &mut Engine, line: &str) -> u3
         "shot" => engine.save_screenshot(rest),
         "undo" => editor.undo(),
         "build" => editor.build_game(engine),
+        "export" => {
+            //export <mac|mac-intel|windows|linux> <folder>
+            let (key, folder) = rest.split_once(' ').unwrap_or((rest, ""));
+            match export::Platform::from_key(key) {
+                Some(platform) => match export::run_blocking(editor.export_job(platform, folder.into())) {
+                    Ok(path) => println!("[test] exported {}", path.display()),
+                    Err(e) => println!("[test] export failed: {e}"),
+                },
+                None => println!("[test] unknown platform {key}"),
+            }
+        }
         "close" => editor.close_project(),
         "settings" => editor.settings_open = !editor.settings_open,
+        "export_window" => editor.open_export(),
         "new_project" => {
             let (path, mode) = rest.rsplit_once(' ').unwrap_or((rest, "3d"));
             let path = std::path::Path::new(path);

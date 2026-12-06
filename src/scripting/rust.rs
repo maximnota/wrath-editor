@@ -187,7 +187,8 @@ pub fn build(project: &Path, scripts: Vec<String>) -> Receiver<Result<PathBuf, S
     receive
 }
 
-fn build_now(project: &Path, scripts: &[String]) -> Result<PathBuf, String> {
+/// Writes the crate that wraps the scripts, in `.wrath/rust_scripts`; gives back its folder.
+pub fn write_crate(project: &Path, scripts: &[String]) -> Result<PathBuf, String> {
     let dir = project.join(".wrath").join("rust_scripts");
     let src = dir.join("src");
     std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
@@ -199,7 +200,8 @@ fn build_now(project: &Path, scripts: &[String]) -> Result<PathBuf, String> {
     for (i, script) in scripts.iter().enumerate() {
         let path = project.join(script);
         let source = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {script}: {e}"))?;
-        lib.push_str(&format!("\n#[path = {:?}]\nmod script_{i};\n", path.to_string_lossy()));
+        //relative to src/, so the crate builds wherever the project is (Docker too)
+        lib.push_str(&format!("\n#[path = {:?}]\nmod script_{i};\n", format!("../../../{script}")));
         for (export, function) in [("start", "start"), ("update", "update")] {
             if source.contains(&format!("fn {function}(")) {
                 lib.push_str(&format!(
@@ -209,7 +211,11 @@ fn build_now(project: &Path, scripts: &[String]) -> Result<PathBuf, String> {
         }
     }
     write(src.join("lib.rs"), &lib)?;
+    Ok(dir)
+}
 
+fn build_now(project: &Path, scripts: &[String]) -> Result<PathBuf, String> {
+    let dir = write_crate(project, scripts)?;
     let output = Command::new("cargo")
         .args(["build", "--message-format", "short", "--manifest-path"])
         .arg(dir.join("Cargo.toml"))

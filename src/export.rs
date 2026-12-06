@@ -1,0 +1,625 @@
+//! File → Export Game: packs the project with a player for macOS, Windows or Linux into a folder
+//! you choose.
+//!
+//! The editor itself is the player (it runs a game when it finds one next to it). For this
+//! computer that's just a copy of the running editor. For the other systems the player is
+//! compiled from the editor's source: with rustup's stable toolchain for an Intel Mac, plus MinGW
+//! for Windows, and inside Docker for Linux. Python isn't in those players, since each would need
+//! that system's Python to build against.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use wrath_game_engine::Rect;
+
+use crate::editor::Editor;
+use crate::scripting::Level;
+use crate::ui::{id, theme, Ui, ROW};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Platform {
+    MacArm,
+    MacIntel,
+    Windows,
+    Linux,
+}
+
+impl Platform {
+    pub const ALL: [Platform; 4] = [Platform::MacArm, Platform::MacIntel, Platform::Windows, Platform::Linux];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Platform::MacArm => "macOS (Apple Silicon)",
+            Platform::MacIntel => "macOS (Intel)",
+            Platform::Windows => "Windows",
+            Platform::Linux => "Linux",
+        }
+    }
+
+    /// The short name the `export` test command takes.
+    pub fn key(self) -> &'static str {
+        match self {
+            Platform::MacArm => "mac",
+            Platform::MacIntel => "mac-intel",
+            Platform::Windows => "windows",
+            Platform::Linux => "linux",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Platform> {
+        Platform::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    fn target(self) -> &'static str {
+        match self {
+            Platform::MacArm => "aarch64-apple-darwin",
+            Platform::MacIntel => "x86_64-apple-darwin",
+            Platform::Windows => "x86_64-pc-windows-gnu",
+            Platform::Linux => "x86_64-unknown-linux-gnu",
+        }
+    }
+
+    /// The system the editor is running on, if it's one of these.
+    pub fn host() -> Option<Platform> {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(Platform::MacArm)
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            Some(Platform::MacIntel)
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            Some(Platform::Windows)
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(Platform::Linux)
+        } else {
+            None
+        }
+    }
+
+    fn is_mac(self) -> bool {
+        matches!(self, Platform::MacArm | Platform::MacIntel)
+    }
+
+    fn library_name(self) -> &'static str {
+        match self {
+            Platform::Windows => "wrath_scripts.dll",
+            Platform::Linux => "libwrath_scripts.so",
+            _ => "libwrath_scripts.dylib",
+        }
+    }
+
+    /// What exporting for this system needs, and whether it's here.
+    fn check(self) -> Result<String, String> {
+        if Platform::host() == Some(self) {
+            return Ok("This computer".into());
+        }
+        if source_dir().is_none() {
+            return Err("Needs the editor's source code on this computer".into());
+        }
+        if find_tool("rustup").is_none() {
+            return Err("Needs Rust from rustup.rs".into());
+        }
+        match self {
+            Platform::MacArm | Platform::MacIntel if !cfg!(target_os = "macos") => Err("Can only be made on a Mac".into()),
+            Platform::MacArm | Platform::MacIntel => Ok("Compiled here with Rust".into()),
+            Platform::Windows if find_tool("x86_64-w64-mingw32-gcc").is_none() => Err("Needs MinGW (brew install mingw-w64)".into()),
+            Platform::Windows => Ok("Compiled here with Rust and MinGW".into()),
+            Platform::Linux if find_tool("docker").is_none() => Err("Needs Docker Desktop".into()),
+            Platform::Linux => Ok("Compiled in Docker (Docker must be running)".into()),
+        }
+    }
+}
+
+// ---- the window ----
+
+pub struct ExportWindow {
+    pub open: bool,
+    platform: Platform,
+    folder: String,
+    checks: Vec<Result<String, String>>,
+    job: Option<Receiver<Message>>,
+    started: Instant,
+    lines: Vec<String>,
+    result: Option<Result<PathBuf, String>>,
+    picking: Option<Receiver<Option<PathBuf>>>,
+}
+
+impl Default for ExportWindow {
+    fn default() -> Self {
+        Self {
+            open: false,
+            platform: Platform::host().unwrap_or(Platform::Windows),
+            folder: String::new(),
+            checks: Vec::new(),
+            job: None,
+            started: Instant::now(),
+            lines: Vec::new(),
+            result: None,
+            picking: None,
+        }
+    }
+}
+
+impl ExportWindow {
+    pub fn show(&mut self, ed_project: &Path, settings: &crate::project::ProjectSettings) {
+        self.open = true;
+        if self.job.is_none() {
+            self.result = None;
+            self.lines.clear();
+        }
+        self.platform = settings.export_platform.or(Platform::host()).unwrap_or(Platform::Windows);
+        self.folder = if settings.export_folder.trim().is_empty() {
+            ed_project.join("build").to_string_lossy().into_owned()
+        } else {
+            settings.export_folder.clone()
+        };
+        self.checks = Platform::ALL.iter().map(|p| p.check()).collect();
+    }
+
+    /// Picks up messages from an export running in the background.
+    pub fn poll(&mut self) -> Option<Result<PathBuf, String>> {
+        let job = self.job.as_ref()?;
+        let mut finished = None;
+        while let Ok(message) = job.try_recv() {
+            match message {
+                Message::Line(line) => self.lines.push(line),
+                Message::Done(result) => finished = Some(result),
+            }
+        }
+        if let Some(result) = &finished {
+            self.job = None;
+            self.result = Some(result.clone());
+        }
+        finished
+    }
+}
+
+pub enum Message {
+    Line(String),
+    Done(Result<PathBuf, String>),
+}
+
+/// Everything an export needs, gathered on the main thread.
+pub struct Job {
+    pub platform: Platform,
+    pub folder: PathBuf,
+    pub project: PathBuf,
+    pub name: String,
+    pub start_scene: String,
+    pub rust_scripts: Vec<String>,
+    pub uses_python: bool,
+}
+
+pub fn start(job: Job) -> Receiver<Message> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = run(&job, &send);
+        let _ = send.send(Message::Done(result));
+    });
+    receive
+}
+
+pub fn window(ed: &mut Editor, ui: &mut Ui, window: Rect) {
+    if let Some(result) = ed.export.poll() {
+        match result {
+            Ok(path) => ed.log(Level::Info, format!("Exported {}", path.display())),
+            Err(e) => ed.log(Level::Error, format!("Export failed: {e}")),
+        }
+    }
+    let x = &mut ed.export;
+    if let Some(picking) = &x.picking {
+        if let Ok(answer) = picking.try_recv() {
+            if let Some(path) = answer {
+                x.folder = path.to_string_lossy().into_owned();
+            }
+            x.picking = None;
+        }
+    }
+
+    ui.rect(Rect::new(window.x, window.y + crate::editor::TOOLBAR, window.w, window.h - crate::editor::TOOLBAR), glam::Vec4::new(0.0, 0.0, 0.0, 0.45));
+    let w = 560.0f32.min(window.w - 40.0);
+    let h = 560.0f32.min(window.h - crate::editor::TOOLBAR - 40.0);
+    let r = Rect::new(window.x + (window.w - w) / 2.0, window.y + crate::editor::TOOLBAR + 20.0, w, h);
+    let body = crate::panels::panel(ui, r, "Export Game");
+    ui.outline(r, theme::BORDER);
+    let close = Rect::new(r.x + r.w - 28.0, r.y + 3.0, 24.0, 20.0);
+    if ui.button(id("export-close"), close, "x") || (ui.e.key_pressed(wrath_game_engine::Key::ESCAPE) && !ui.s.typing()) {
+        x.open = false;
+    }
+
+    let cx = body.x + 14.0;
+    let cw = body.w - 28.0;
+    let mut y = body.y + 10.0;
+    let busy = x.job.is_some();
+
+    ui.label(Rect::new(cx, y, cw, ROW), theme::TEXT_DIM, "Platform");
+    y += ROW + 2.0;
+    let half = (cw - 8.0) / 2.0;
+    for (i, platform) in Platform::ALL.into_iter().enumerate() {
+        let b = Rect::new(cx + (i % 2) as f32 * (half + 8.0), y + (i / 2) as f32 * 58.0, half, 50.0);
+        let check = x.checks.get(i).cloned().unwrap_or(Err(String::new()));
+        let on = x.platform == platform;
+        if ui.toggle(id(("export-platform", i)), Rect::new(b.x, b.y, b.w, 28.0), platform.label(), on) && !busy {
+            x.platform = platform;
+        }
+        let (color, text) = match &check {
+            Ok(t) => (theme::TEXT_DIM, t.as_str()),
+            Err(t) => (theme::RED, t.as_str()),
+        };
+        ui.label(Rect::new(b.x + 4.0, b.y + 30.0, b.w - 8.0, 20.0), color, text);
+    }
+    y += 2.0 * 58.0 + 8.0;
+
+    ui.label(Rect::new(cx, y, cw, ROW), theme::TEXT_DIM, "Put it in");
+    y += ROW + 2.0;
+    let (field, choose) = Rect::new(cx, y, cw, ROW + 4.0).cut_left(cw - 100.0);
+    ui.text_field(id("export-folder"), field, &mut x.folder);
+    if ui.button(id("export-choose"), Rect::new(choose.x + 6.0, choose.y, choose.w - 6.0, choose.h), "Choose...") && x.picking.is_none() {
+        x.picking = Some(crate::project::pick_folder("Where should the exported game go?"));
+    }
+    y += ROW + 10.0;
+    let name = game_name(&ed.settings.name, &ed.project);
+    let made = if x.platform.is_mac() { format!("{name}.app") } else { format!("{name}{}", std::path::MAIN_SEPARATOR) };
+    ui.label(Rect::new(cx, y, cw, ROW), theme::TEXT_DIM, &format!("Makes {made} in that folder."));
+    y += ROW + 10.0;
+
+    let ready = x.checks.get(Platform::ALL.iter().position(|p| *p == x.platform).unwrap_or(0)).is_some_and(|c| c.is_ok());
+    let export = Rect::new(cx, y, cw, ROW + 12.0);
+    let label = if busy { format!("Exporting... {}s", x.started.elapsed().as_secs()) } else { format!("Export for {}", x.platform.label()) };
+    let clicked = ui.button_colored(id("export-go"), export, &label, Some(if ready && !busy { theme::ACCENT } else { theme::BUTTON }));
+    y += ROW + 22.0;
+
+    //what's happening, newest at the bottom
+    let log = Rect::new(cx, y, cw, body.y + body.h - y - 48.0);
+    ui.round(log, theme::BG);
+    let fit = ((log.h - 8.0) / 20.0).max(0.0) as usize;
+    let mut lines: Vec<(glam::Vec4, String)> = x.lines.iter().map(|l| (theme::TEXT_DIM, l.clone())).collect();
+    match &x.result {
+        Some(Ok(path)) => lines.push((theme::GREEN, format!("Done: {}", path.display()))),
+        Some(Err(e)) => lines.extend(e.lines().map(|l| (theme::RED, l.to_string()))),
+        None => {}
+    }
+    ui.clip(Some(log));
+    for (i, (color, line)) in lines.iter().skip(lines.len().saturating_sub(fit)).enumerate() {
+        ui.label(Rect::new(log.x + 8.0, log.y + 4.0 + i as f32 * 20.0, log.w - 16.0, 20.0), *color, line);
+    }
+    ui.clip(None);
+    let bottom = Rect::new(cx, body.y + body.h - 38.0, 170.0, ROW + 4.0);
+    if let Some(Ok(path)) = &x.result {
+        if ui.button(id("export-reveal"), bottom, "Show in Finder") {
+            crate::browser::reveal(path);
+        }
+    }
+
+    if clicked && ready && !busy {
+        let (platform, folder) = (x.platform, x.folder.trim().to_string());
+        ed.settings.export_folder = folder.clone();
+        ed.settings.export_platform = Some(platform);
+        ed.save_settings();
+        let job = ed.export_job(platform, PathBuf::from(folder));
+        let x = &mut ed.export;
+        x.lines.clear();
+        x.result = None;
+        x.started = Instant::now();
+        x.job = Some(start(job));
+    }
+}
+
+/// The project's name, made safe to use as a file name.
+pub fn game_name(name: &str, project: &Path) -> String {
+    let name: String = name.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
+    if name.trim().is_empty() { crate::project::folder_name(project) } else { name.trim().to_string() }
+}
+
+// ---- doing it ----
+
+fn run(job: &Job, send: &Sender<Message>) -> Result<PathBuf, String> {
+    let say = |s: String| {
+        let _ = send.send(Message::Line(s));
+    };
+    let host = Platform::host() == Some(job.platform);
+    if !host && job.uses_python {
+        return Err(format!(
+            "This game uses Python scripts, which can only be exported for this computer ({}).\nUse Luau or Rust scripts to export for other systems.",
+            Platform::host().map(Platform::label).unwrap_or("this system")
+        ));
+    }
+    job.platform.check()?;
+    std::fs::create_dir_all(&job.folder).map_err(|e| format!("Couldn't make {}: {e}", job.folder.display()))?;
+
+    //the player
+    let (player, extras) = if host {
+        (std::env::current_exe().map_err(|e| e.to_string())?, Vec::new())
+    } else {
+        build_player(job.platform, &say)?
+    };
+
+    //Rust scripts, compiled for that system
+    let scripts = if job.rust_scripts.is_empty() {
+        None
+    } else {
+        say("Compiling the Rust scripts...".into());
+        Some(build_scripts(job, host)?)
+    };
+
+    say("Putting the game together...".into());
+    let out = package(job, &player, &extras, scripts.as_deref())?;
+    if host && job.uses_python {
+        say("This game uses Python, so the computer that runs it needs Python installed.".into());
+    }
+    Ok(out)
+}
+
+/// The folder the editor was compiled from, if it's still here (the players are built from it).
+fn source_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    dir.join("Cargo.toml").is_file().then_some(dir)
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where tools usually are; an app started from Finder doesn't get the shell's PATH.
+fn search_path() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/Applications/Docker.app/Contents/Resources/bin"] {
+        dirs.push(PathBuf::from(extra));
+    }
+    dirs.push(home().join(".cargo").join("bin"));
+    dirs
+}
+
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    search_path().into_iter().map(|d| d.join(&file)).find(|p| p.is_file())
+}
+
+fn path_env() -> std::ffi::OsString {
+    std::env::join_paths(search_path()).unwrap_or_default()
+}
+
+/// Runs a command; gives back its output, or the end of its errors.
+fn run_command(command: &mut Command) -> Result<String, String> {
+    let output = command.env("PATH", path_env()).output().map_err(|e| format!("Couldn't run {:?}: {e}", command.get_program()))?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        Ok(text)
+    } else {
+        let errors: Vec<&str> = text.lines().filter(|l| l.contains("error") || l.contains("Error")).collect();
+        let shown = if errors.is_empty() { text.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>() } else { errors.into_iter().take(12).collect() };
+        Err(shown.join("\n"))
+    }
+}
+
+/// rustup's stable toolchain with `target` added; gives back its cargo and rustc.
+fn toolchain(target: &str, say: &dyn Fn(String)) -> Result<(PathBuf, PathBuf), String> {
+    let rustup = find_tool("rustup").ok_or("Exporting for other systems needs Rust from https://rustup.rs")?;
+    let sysroot = match run_command(Command::new(&rustup).args(["run", "stable", "rustc", "--print", "sysroot"])) {
+        Ok(s) => s,
+        Err(_) => {
+            say("Installing Rust's stable toolchain (once)...".into());
+            run_command(Command::new(&rustup).args(["toolchain", "install", "stable", "--profile", "minimal"]))?;
+            run_command(Command::new(&rustup).args(["run", "stable", "rustc", "--print", "sysroot"]))?
+        }
+    };
+    let sysroot = PathBuf::from(sysroot.trim());
+    let installed = run_command(Command::new(&rustup).args(["target", "list", "--installed", "--toolchain", "stable"])).unwrap_or_default();
+    if !installed.lines().any(|l| l.trim() == target) {
+        say(format!("Adding Rust's {target} target (once)..."));
+        run_command(Command::new(&rustup).args(["target", "add", "--toolchain", "stable", target]))?;
+    }
+    let exe = |n: &str| sysroot.join("bin").join(if cfg!(windows) { format!("{n}.exe") } else { n.to_string() });
+    Ok((exe("cargo"), exe("rustc")))
+}
+
+/// A cargo command for `platform`, set up to cross-compile from here.
+fn cross_cargo(platform: Platform, dir: &Path, say: &dyn Fn(String)) -> Result<Command, String> {
+    let (cargo, rustc) = toolchain(platform.target(), say)?;
+    let mut command = Command::new(cargo);
+    command.current_dir(dir).env("RUSTC", rustc);
+    if platform == Platform::Windows {
+        let gcc = find_tool("x86_64-w64-mingw32-gcc").ok_or("Exporting for Windows needs MinGW: brew install mingw-w64")?;
+        command.env("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", gcc);
+        //fermium links SDL by its MSVC name; sdl_alias holds MinGW's build under that name
+        command.env("RUSTFLAGS", format!("-L {}", sdl_alias().display()));
+    }
+    Ok(command)
+}
+
+fn players_dir() -> PathBuf {
+    home().join(".wrath").join("players")
+}
+
+fn sdl_alias() -> PathBuf {
+    players_dir().join("sdl-alias")
+}
+
+/// Compiles the editor for `platform` (without Python); gives back the player and any files
+/// that must sit next to it.
+fn build_player(platform: Platform, say: &dyn Fn(String)) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let source = source_dir().ok_or("Exporting for other systems needs the editor's source code on this computer")?;
+    if platform == Platform::Linux {
+        return Ok((build_in_docker(&source, say)?, Vec::new()));
+    }
+    say(format!("Compiling the {} player (the first time takes a few minutes)...", platform.label()));
+    let target_dir = players_dir().join("target");
+    let build = |say: &dyn Fn(String)| -> Result<String, String> {
+        run_command(
+            cross_cargo(platform, &source, say)?
+                .args(["build", "--release", "--no-default-features", "--target", platform.target(), "--target-dir"])
+                .arg(&target_dir),
+        )
+    };
+    if let Err(e) = build(say) {
+        if !(platform == Platform::Windows && e.contains("SDL2-static")) {
+            return Err(e);
+        }
+        //first Windows build: SDL is built now, so give it the name fermium looks for and go again
+        let built = std::fs::read_dir(target_dir.join(platform.target()).join("release").join("build"))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|d| d.path().join("out").join("lib").join("libSDL2.a"))
+            .find(|p| p.is_file() && p.to_string_lossy().contains("fermium"))
+            .ok_or_else(|| format!("SDL didn't build for Windows:\n{e}"))?;
+        std::fs::create_dir_all(sdl_alias()).map_err(|e| e.to_string())?;
+        std::fs::copy(built, sdl_alias().join("libSDL2-static.a")).map_err(|e| e.to_string())?;
+        build(say)?;
+    }
+    let exe = if platform == Platform::Windows { "wrath-editor.exe" } else { "wrath-editor" };
+    let player = target_dir.join(platform.target()).join("release").join(exe);
+    let extras = if platform == Platform::Windows { mingw_dlls()? } else { Vec::new() };
+    Ok((player, extras))
+}
+
+/// The MinGW runtime the Windows player needs (Luau is C++).
+fn mingw_dlls() -> Result<Vec<PathBuf>, String> {
+    let gcc = find_tool("x86_64-w64-mingw32-gcc").ok_or("MinGW isn't installed")?;
+    let lib = run_command(Command::new(&gcc).arg("-print-file-name=libstdc++-6.dll"))?;
+    let lib = PathBuf::from(lib.trim());
+    let dirs = [lib.parent().map(Path::to_path_buf).unwrap_or_default(), lib.parent().and_then(Path::parent).map(|p| p.join("bin")).unwrap_or_default()];
+    ["libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"]
+        .iter()
+        .map(|name| dirs.iter().map(|d| d.join(name)).find(|p| p.is_file()).ok_or_else(|| format!("Couldn't find MinGW's {name}")))
+        .collect()
+}
+
+const LINUX_IMAGE: &str = "wrath-linux-builder";
+const LINUX_DOCKERFILE: &str = "FROM rust:1-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends cmake libx11-dev libxext-dev libxrandr-dev \
+    libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxinerama-dev libwayland-dev libxkbcommon-dev \
+    libegl1-mesa-dev libgl1-mesa-dev libasound2-dev libpulse-dev libdbus-1-dev libudev-dev && rm -rf /var/lib/apt/lists/*
+";
+
+/// The Linux build image, made once: Rust plus the headers SDL and audio need.
+fn linux_image(docker: &Path, say: &dyn Fn(String)) -> Result<(), String> {
+    run_command(Command::new(docker).arg("info")).map_err(|_| "Docker isn't running: open Docker Desktop and try again".to_string())?;
+    if run_command(Command::new(docker).args(["image", "inspect", LINUX_IMAGE])).is_ok() {
+        return Ok(());
+    }
+    say("Setting up Docker for Linux builds (once, a few minutes)...".into());
+    let dir = players_dir().join("docker");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("Dockerfile"), LINUX_DOCKERFILE).map_err(|e| e.to_string())?;
+    run_command(Command::new(docker).args(["build", "--platform", "linux/amd64", "-t", LINUX_IMAGE]).arg(&dir))?;
+    Ok(())
+}
+
+fn docker_run(docker: &Path, mounts: &[(PathBuf, &str)], script: &str) -> Result<String, String> {
+    let mut command = Command::new(docker);
+    command.args(["run", "--rm", "--platform", "linux/amd64", "-v", "wrath-cargo-registry:/usr/local/cargo/registry"]);
+    for (host, inside) in mounts {
+        command.arg("-v").arg(format!("{}:{inside}", host.display()));
+    }
+    command.args([LINUX_IMAGE, "bash", "-c", script]);
+    run_command(&mut command)
+}
+
+fn build_in_docker(source: &Path, say: &dyn Fn(String)) -> Result<PathBuf, String> {
+    let docker = find_tool("docker").ok_or("Exporting for Linux needs Docker Desktop")?;
+    linux_image(&docker, say)?;
+    say("Compiling the Linux player in Docker (the first time takes a while)...".into());
+    //the editor's folder and its neighbours, so a local engine checkout next to it is found too
+    let parent = source.parent().ok_or("The editor's source has no parent folder")?;
+    let name = source.file_name().ok_or("Odd source folder")?.to_string_lossy();
+    let out = players_dir().join("linux");
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    docker_run(
+        &docker,
+        &[(parent.to_path_buf(), "/src"), (out.clone(), "/out")],
+        &format!("set -e; cd '/src/{name}'; CARGO_TARGET_DIR=/out/target cargo build --release --no-default-features; cp /out/target/release/wrath-editor /out/wrath-player"),
+    )?;
+    Ok(out.join("wrath-player"))
+}
+
+/// Compiles the project's Rust scripts for the export's system; gives back the library.
+fn build_scripts(job: &Job, host: bool) -> Result<PathBuf, String> {
+    let dir = crate::scripting::rust::write_crate(&job.project, &job.rust_scripts)?;
+    let name = job.platform.library_name();
+    if host {
+        run_command(Command::new(find_tool("cargo").ok_or("Rust scripts need Rust installed")?).current_dir(&dir).args(["build", "--release"]))
+            .map_err(|e| format!("Rust scripts didn't compile:\n{e}"))?;
+        return Ok(dir.join("target").join("release").join(name));
+    }
+    if job.platform == Platform::Linux {
+        let docker = find_tool("docker").ok_or("Needs Docker")?;
+        linux_image(&docker, &|_| {})?;
+        docker_run(
+            &docker,
+            &[(job.project.clone(), "/project")],
+            "set -e; cd /project/.wrath/rust_scripts; CARGO_TARGET_DIR=target/linux cargo build --release",
+        )
+        .map_err(|e| format!("Rust scripts didn't compile:\n{e}"))?;
+        return Ok(dir.join("target").join("linux").join("release").join(name));
+    }
+    run_command(cross_cargo(job.platform, &dir, &|_| {})?.args(["build", "--release", "--target", job.platform.target()]))
+        .map_err(|e| format!("Rust scripts didn't compile:\n{e}"))?;
+    Ok(dir.join("target").join(job.platform.target()).join("release").join(name))
+}
+
+/// Lays the game out in the chosen folder: a .app on a Mac, otherwise a folder with the
+/// program, anything it needs, and the project.
+fn package(job: &Job, player: &Path, extras: &[PathBuf], scripts: Option<&Path>) -> Result<PathBuf, String> {
+    let name = &job.name;
+    let (out, bin_dir, data_dir) = if job.platform.is_mac() {
+        let app = job.folder.join(format!("{name}.app"));
+        (app.clone(), app.join("Contents").join("MacOS"), app.join("Contents").join("Resources").join("project"))
+    } else {
+        let dir = job.folder.join(name);
+        (dir.clone(), dir.clone(), dir.join("project"))
+    };
+    if out.exists() {
+        std::fs::remove_dir_all(&out).map_err(|e| format!("Couldn't replace {}: {e}", out.display()))?;
+    }
+    std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    let exe = if job.platform == Platform::Windows { format!("{name}.exe") } else { name.clone() };
+    std::fs::copy(player, bin_dir.join(&exe)).map_err(|e| format!("Couldn't copy the player: {e}"))?;
+    for extra in extras {
+        let copy = bin_dir.join(extra.file_name().unwrap_or_default());
+        std::fs::copy(extra, &copy).map_err(|e| e.to_string())?;
+        //MinGW's DLLs come with their debug info (libstdc++ is 26 MB of it)
+        if let Some(strip) = find_tool("x86_64-w64-mingw32-strip") {
+            let _ = run_command(Command::new(strip).arg("--strip-unneeded").arg(&copy));
+        }
+    }
+    //don't copy the export into itself when it's going inside the project
+    let mut skip = vec!["build".to_string(), ".wrath".into(), ".vscode".into(), "target".into()];
+    if let Ok(inside) = job.folder.strip_prefix(&job.project) {
+        if let Some(first) = inside.components().next() {
+            skip.push(first.as_os_str().to_string_lossy().into_owned());
+        }
+    }
+    let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
+    crate::editor::copy_dir(&job.project, &data_dir, &skip)?;
+    std::fs::write(data_dir.join("game.json"), format!("{{\"scene\": {:?}}}", job.start_scene)).map_err(|e| e.to_string())?;
+    if let Some(lib) = scripts {
+        let prebuilt = data_dir.join(".wrath").join("prebuilt");
+        std::fs::create_dir_all(&prebuilt).map_err(|e| e.to_string())?;
+        std::fs::copy(lib, prebuilt.join(job.platform.library_name())).map_err(|e| format!("Couldn't copy the Rust scripts: {e}"))?;
+    }
+    if job.platform.is_mac() {
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>CFBundleExecutable</key><string>{name}</string>\n<key>CFBundleIdentifier</key><string>com.wrath.{id}</string>\n<key>CFBundleName</key><string>{name}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1.0</string>\n<key>NSHighResolutionCapable</key><true/>\n</dict>\n</plist>\n",
+            id = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+        );
+        std::fs::write(out.join("Contents").join("Info.plist"), plist).map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(bin_dir.join(&exe), std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(out)
+}
+
+/// Runs an export to the end, for the `export` test command.
+pub fn run_blocking(job: Job) -> Result<PathBuf, String> {
+    let receive = start(job);
+    loop {
+        match receive.recv().map_err(|e| e.to_string())? {
+            Message::Line(line) => println!("[export] {line}"),
+            Message::Done(result) => return result,
+        }
+    }
+}

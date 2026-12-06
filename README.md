@@ -34,7 +34,7 @@ cargo run --release -- --play path/to/project   # runs a game without the editor
 - **Console:** shows logs and script errors, with tracebacks.
 - **Play / Pause / Step:** plays a copy of the scene in the Game tab, so nothing you do in play mode is kept. Click the game to give it the keyboard.
 - **Undo/redo** (Cmd/Ctrl+Z, Shift+Z), **save** (Cmd/Ctrl+S); scenes are JSON `.wscene` files.
-- **File → Build Game:** writes a standalone app to `build/`; on macOS this is a `.app`.
+- **Export** (toolbar, or File → Export Game...): pick a platform and a folder, then press Export. See [Exporting](#exporting).
 
 ## Scripts
 
@@ -50,6 +50,21 @@ The API is the same in all three languages:
 - Objects: position, rotation, scale, colour, active and name.
 - Colours are 0–255, or a hex code: `obj.color = "#ff8000"`, `wrath.rgb(255, 128, 0)` / `wrath.hex("#ff8000")`; in Rust, `Color::rgb(255, 128, 0)` / `Color::hex("#ff8000")`. In Luau, read a colour back as `c.r`, `c.g`, `c.b` and `c.a`.
 - Functions: `find`, `spawn`, `instantiate`, `destroy`, `overlaps`, `key_held`/`key_pressed`, the mouse functions, `time` and `log`.
+
+## Exporting
+
+A game is the editor's player next to a copy of the project: a `.app` on macOS, or a folder with the program in it on Windows and Linux. The window remembers the last folder and platform per project.
+
+| Platform | What it needs on a Mac |
+| --- | --- |
+| This computer | Nothing. The running editor is copied as the player. |
+| macOS (Intel / Apple Silicon) | Rust from [rustup](https://rustup.rs). The editor adds the stable toolchain and target if they're missing. |
+| Windows | rustup, plus MinGW (`brew install mingw-w64`). MinGW's three runtime DLLs are shipped next to the `.exe`. |
+| Linux | Docker Desktop, running. The first export builds a `wrath-linux-builder` image with SDL's X11/Wayland/ALSA headers. |
+
+The players for other systems are compiled from the editor's source, so they need that source on this computer. They're cached in `~/.wrath/players`, so only the first export for each system is slow (a few minutes). Rust scripts are compiled for the chosen system as well.
+
+Python isn't built into those players, so a game with Python scripts can only be exported for the computer the editor runs on.
 
 ## Developing
 

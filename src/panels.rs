@@ -15,7 +15,7 @@ const PRIMITIVES: [&str; 8] = ["cube", "sphere", "plane", "pyramid", "quad", "ci
 pub const PANEL_RADIUS: f32 = 7.0;
 
 /// A rounded panel with a title bar; gives back the area under the title.
-fn panel(ui: &mut Ui, r: Rect, title: &str) -> Rect {
+pub fn panel(ui: &mut Ui, r: Rect, title: &str) -> Rect {
     let (header, body) = panel_frame(ui, r);
     ui.label(Rect::new(header.x + 10.0, header.y, header.w - 20.0, header.h), theme::TEXT, title);
     body
@@ -73,7 +73,7 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     // file menu
     let file = next(52.0);
     if ui.button(id("file"), file, "File") {
-        let items = ["New / Open Project...", "New Scene", "Save   (Cmd/Ctrl+S)", "Project Settings", "Build Game", "Show Project Folder"];
+        let items = ["New / Open Project...", "New Scene", "Save   (Cmd/Ctrl+S)", "Project Settings", "Export Game...", "Show Project Folder"];
         ui.open_menu(id("file-menu"), file, items.map(String::from).to_vec(), 200.0);
     }
     if let Some(i) = ui.menu_result(id("file-menu")) {
@@ -82,7 +82,7 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             1 => ed.new_scene(ui.e),
             2 => ed.save(ui.e),
             3 => ed.settings_open = true,
-            4 => ed.build_game(ui.e),
+            4 => ed.open_export(),
             _ => {
                 if let Err(e) = crate::editor::open_with_system(&ed.project) {
                     ed.log(Level::Error, e);
@@ -107,6 +107,11 @@ pub fn toolbar(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             ed.settings_open = !ed.settings_open;
         }
         ui.tooltip(b, "Project and scene settings: 2D or 3D, the start scene, background, lighting...");
+        let b = next(70.0);
+        if !playing && ui.toggle(id("export"), b, "Export", ed.export.open) {
+            if ed.export.open { ed.export.open = false } else { ed.open_export() }
+        }
+        ui.tooltip(b, "Export the game for macOS, Windows or Linux");
     }
 
     // play controls in the middle

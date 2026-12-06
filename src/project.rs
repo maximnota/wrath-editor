@@ -20,11 +20,14 @@ pub struct ProjectSettings {
     pub mode: Mode,
     /// The scene a built game starts with.
     pub start_scene: String,
+    /// Where Export Game put it last, and for which system.
+    pub export_folder: String,
+    pub export_platform: Option<crate::export::Platform>,
 }
 
 impl Default for ProjectSettings {
     fn default() -> Self {
-        Self { name: "My Game".into(), mode: Mode::ThreeD, start_scene: "scenes/main.wscene".into() }
+        Self { name: "My Game".into(), mode: Mode::ThreeD, start_scene: "scenes/main.wscene".into(), export_folder: String::new(), export_platform: None }
     }
 }
 
@@ -107,7 +110,7 @@ pub fn fill(path: &Path, name: &str, mode: Mode) -> Result<(), String> {
     }
     save_scene(&path.join("scenes").join("main.wscene"), &scene)?;
     write("README.txt", include_str!("scripting/templates/project_readme.txt"))?;
-    ProjectSettings { name: name.to_string(), mode, start_scene: "scenes/main.wscene".into() }.save(path)
+    ProjectSettings { name: name.to_string(), mode, ..Default::default() }.save(path)
 }
 
 // ---- recently opened projects, in ~/.wrath/recent.json ----

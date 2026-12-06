@@ -142,6 +142,7 @@ pub struct Editor {
     pub confirm_close: bool,
     /// The Settings window is showing.
     pub settings_open: bool,
+    pub export: crate::export::ExportWindow,
     pub layout: Layout,
     /// Which panel edge is being dragged: 1 hierarchy, 2 inspector, 3 project.
     splitter: u8,
@@ -196,6 +197,7 @@ impl Editor {
             hub: None,
             confirm_close: false,
             settings_open: false,
+            export: Default::default(),
             layout: Layout::load(),
             splitter: 0,
             view_tab: ViewTab::Scene,
@@ -343,7 +345,7 @@ impl Editor {
         let regions = self.layout.regions(window);
         let view = regions.view;
         engine.set_view_rect(Some(view));
-        let modal = self.settings_open || self.confirm_close || self.browser.deleting.is_some();
+        let modal = self.settings_open || self.export.open || self.confirm_close || self.browser.deleting.is_some();
 
         let mouse = engine.mouse_position();
         let hovering = view.contains(mouse) && !modal && self.splitter == 0;
@@ -438,6 +440,8 @@ impl Editor {
                 crate::browser::confirm_delete(self, &mut ui, full);
             } else if self.settings_open {
                 crate::panels::settings_window(self, &mut ui, full);
+            } else if self.export.open {
+                crate::export::window(self, &mut ui, full);
             } else {
                 self.shortcuts(&mut ui);
             }
@@ -479,7 +483,7 @@ impl Editor {
         let window = engine.window_size();
         let r = self.layout.regions(window);
         let m = engine.mouse_position();
-        if engine.mouse_pressed(MouseButton::Left) && self.ui.popup.is_none() && !self.settings_open && !self.confirm_close {
+        if engine.mouse_pressed(MouseButton::Left) && self.ui.popup.is_none() && !self.settings_open && !self.export.open && !self.confirm_close {
             let near = |a: f32, b: f32| (a - b).abs() <= GAP + 2.0;
             self.splitter = if near(m.x, r.hierarchy.x + r.hierarchy.w + GAP / 2.0) && m.y > r.hierarchy.y && m.y < r.hierarchy.y + r.hierarchy.h {
                 1
@@ -1241,68 +1245,46 @@ impl Editor {
 
     // ---- building a standalone game ----
 
+    pub fn open_export(&mut self) {
+        self.settings_open = false;
+        self.export.show(&self.project, &self.settings);
+    }
+
+    /// Exports for this computer into the project's build folder (the `build` test command).
     pub fn build_game(&mut self, engine: &Engine) {
-        if let Err(e) = self.build_now() {
-            self.log(Level::Error, format!("Build failed: {e}"));
-            self.flash(engine, "Build failed; see the console");
-        } else {
-            self.flash(engine, "Built the game into the build folder");
+        let Some(platform) = crate::export::Platform::host() else { return };
+        let job = self.export_job(platform, self.project.join("build"));
+        match crate::export::run_blocking(job) {
+            Ok(path) => {
+                self.log(Level::Info, format!("Built {}", path.display()));
+                self.flash(engine, "Built the game into the build folder");
+            }
+            Err(e) => {
+                self.log(Level::Error, format!("Build failed: {e}"));
+                self.flash(engine, "Build failed; see the console");
+            }
         }
     }
 
-    fn build_now(&mut self) -> Result<(), String> {
+    /// Saves the scene and gathers what an export needs.
+    pub fn export_job(&mut self, platform: crate::export::Platform, folder: PathBuf) -> crate::export::Job {
         let _ = save_scene(&self.scene_path, &self.scene).map(|()| self.saved = self.scene.clone());
-        let name: String = self.settings.name.chars().filter(|c| !matches!(c, '/' | '\\' | ':')).collect();
-        let name = if name.trim().is_empty() { project::folder_name(&self.project) } else { name.trim().to_string() };
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let build = self.project.join("build");
-        let (bin_dir, data_dir) = if cfg!(target_os = "macos") {
-            let app = build.join(format!("{name}.app"));
-            let _ = std::fs::remove_dir_all(&app);
-            (app.join("Contents").join("MacOS"), app.join("Contents").join("Resources").join("project"))
-        } else {
-            let dir = build.join(&name);
-            let _ = std::fs::remove_dir_all(&dir);
-            (dir.clone(), dir.join("project"))
-        };
-        std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
-        let exe_name = if cfg!(windows) { format!("{name}.exe") } else { name.clone() };
-        std::fs::copy(&exe, bin_dir.join(&exe_name)).map_err(|e| format!("Couldn't copy the player: {e}"))?;
-        copy_dir(&self.project, &data_dir, &["build", ".wrath", ".vscode", "target"])?;
-        //the scene this build starts with
-        let start = if self.project.join(&self.settings.start_scene).exists() { self.settings.start_scene.clone() } else { self.relative(&self.scene_path) };
-        std::fs::write(data_dir.join("game.json"), format!("{{\"scene\": {start:?}}}")).map_err(|e| e.to_string())?;
-
-        //Rust scripts: compile now and ship the library
-        let rust: Vec<String> = {
-            //from every scene, since the game can load any of them
-            let scenes: Vec<Scene> = self.files_with(&["wscene"]).iter().filter_map(|f| load_scene(&self.project.join(f)).ok()).collect();
-            let mut v: Vec<String> = scenes.iter().chain([&self.scene]).flat_map(|s| s.entities.iter()).filter_map(|e| e.script.clone()).filter(|s| Language::of(s) == Some(Language::Rust)).collect();
-            v.sort();
-            v.dedup();
-            v
-        };
-        if !rust.is_empty() {
-            self.log(Level::Info, "Compiling Rust scripts for the build...");
-            let built = scripting::rust::build(&self.project, rust).recv().map_err(|e| e.to_string())??;
-            let prebuilt = data_dir.join(".wrath").join("prebuilt");
-            std::fs::create_dir_all(&prebuilt).map_err(|e| e.to_string())?;
-            std::fs::copy(built, prebuilt.join(library_name())).map_err(|e| e.to_string())?;
+        //scripts from every scene, since the game can load any of them
+        let scenes: Vec<Scene> = self.files_with(&["wscene"]).iter().filter_map(|f| load_scene(&self.project.join(f)).ok()).collect();
+        let mut scripts: Vec<String> = scenes.iter().chain([&self.scene]).flat_map(|s| s.entities.iter()).filter_map(|e| e.script.clone()).collect();
+        scripts.sort();
+        scripts.dedup();
+        let start_scene = if self.project.join(&self.settings.start_scene).exists() { self.settings.start_scene.clone() } else { self.relative(&self.scene_path) };
+        let folder = if folder.is_relative() { self.project.join(folder) } else { folder };
+        crate::export::Job {
+            platform,
+            folder,
+            project: self.project.clone(),
+            name: crate::export::game_name(&self.settings.name, &self.project),
+            start_scene,
+            uses_python: scripts.iter().any(|s| Language::of(s) == Some(Language::Python)),
+            rust_scripts: scripts.into_iter().filter(|s| Language::of(s) == Some(Language::Rust)).collect(),
         }
-        if cfg!(target_os = "macos") {
-            let contents = bin_dir.parent().unwrap();
-            let plist = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>CFBundleExecutable</key><string>{name}</string>\n<key>CFBundleIdentifier</key><string>com.wrath.{id}</string>\n<key>CFBundleName</key><string>{name}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1.0</string>\n<key>NSHighResolutionCapable</key><true/>\n</dict>\n</plist>\n",
-                id = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
-            );
-            std::fs::write(contents.join("Info.plist"), plist).map_err(|e| e.to_string())?;
-        }
-        let uses_python = self.scene.entities.iter().any(|e| e.script.as_deref().and_then(Language::of) == Some(Language::Python));
-        self.log(Level::Info, format!("Built {}", self.relative(&self.project.join("build"))));
-        if uses_python {
-            self.log(Level::Warning, "This game uses Python scripts, so it needs Python installed on the computer that runs it");
-        }
-        Ok(())
     }
 }
 
@@ -1316,7 +1298,7 @@ pub fn library_name() -> &'static str {
     }
 }
 
-fn copy_dir(from: &Path, to: &Path, skip: &[&str]) -> Result<(), String> {
+pub fn copy_dir(from: &Path, to: &Path, skip: &[&str]) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
     for entry in std::fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
